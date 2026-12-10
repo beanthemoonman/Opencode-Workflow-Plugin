@@ -13,7 +13,7 @@ export const Workflow = Rpc.define({
   id: "workflow",
   methods: {
     list: {
-      input: request({ sessionID: string }),
+      input: request({ sessionID: string, activeOnly: { type: "boolean" } }, ["sessionID"]),
       output: request({ runs: { type: "array", items: object }, workflows: { type: "array", items: string } }),
     },
     get: { input: request({ sessionID: string, runId: string }), output: object },

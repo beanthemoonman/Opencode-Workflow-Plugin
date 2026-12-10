@@ -20,7 +20,7 @@ await log(`${summaries.filter((item) => item !== null).length} verified`)
 return summaries
 ```
 
-- `agent(prompt, { agent, model, label, schema, phase, retries })` returns text or a validated structure. `agentType` also maps to OpenCode's `agent`. A direct call throws on failure; helpers turn failed slots into `null`.
+- `agent(prompt, { agent, model, label, schema, phase, retries })` returns text or a validated structure. `agentType` also maps to OpenCode's `agent`. In replayable scripts, omit `agent`; the runtime uses `workflow-reader` and treats `explore` as an alias for it. A direct call throws on failure; helpers retain failed slots as `null` and log partial failures. If branches fail and no agent returns a result, the workflow fails with the first error.
 - `pipeline(items, ...stages)` advances each item independently. Each stage receives `(previous, originalItem, index)`. Use it when later stages only need that item's result.
 - `parallel(thunks)` waits for the whole group in input order. Use it when a later step needs every result, such as to deduplicate or synthesize. Skip failed slots explicitly; report missing coverage.
 - `phase(title)` sets the default for future calls. Inside parallel branches pass `phase` per call to avoid sharing mutable phase state. `await log(message)` adds a progress entry.

@@ -23,8 +23,8 @@ Use OpenCode **2.5.1** and Node **22.19 or newer** for npm commands. From this r
 
 1. In a session, enter `/workflow Map the documentation in docs and verify each summary`. The authoring skill guides OpenCode to scout the project and write a script for the work it finds.
 2. Approve the run through OpenCode’s permission UI. The request carries the workflow description, declared phases, hash, and exact source. The run is also listed in `/workflows`, where you can inspect the source.
-3. Open `/workflows` to inspect completed or running work, view per-agent results and logs, or stop a background job. For a foreground run, use OpenCode’s normal stop control.
-4. Choose **Save to project** to keep the exact source as `.opencode/workflows/<name>.js`. Edit the file as needed. Use `/workflow run <name>` or select the saved workflow in `/workflows`. Saving won’t overwrite an existing file.
+3. While a workflow runs, the status above the session prompt shows its phase, progress, and elapsed time. Click it to open that run, or use `/workflows` to browse the session's runs and saved scripts. Use **↑/↓** to select a run, phase, or agent, **Enter** to drill in, and **Esc** to go back. Agent details show the prompt, tool activity, outcome, and token usage where available.
+4. Press **s** to save exact source as `.opencode/workflows/<name>.js`, **v** to view source, and **l** to view logs. Use **r** to replay an eligible run or **x** to stop a background run. For a foreground run, use OpenCode's normal stop control. Use `/workflow run <name>` or select the saved workflow to run it again. Saving won't overwrite an existing file.
 
 The `/workflow` command asks the session model to make the tool call. The plugin reads and executes the saved body itself; it doesn’t ask the model to rewrite the body for a rerun.
 

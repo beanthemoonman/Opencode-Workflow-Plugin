@@ -15,7 +15,7 @@ const binary = process.env.WORKFLOW_TEST_OPENCODE
 test("OpenCode runs, saves, replays, approves, and cancels workflows", { skip: !binary, timeout: 60_000 }, async () => {
   const root = await mkdtemp(path.join(process.env.WORKFLOW_TEST_TMP ?? tmpdir(), "workflow-opencode-"))
   const source = `export const meta = { name: "demo", description: "Demo", replayable: true }
-const result = await agent("SCRIPT_CHILD", { label: "A" })
+const result = await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })
 await log("verification complete")
 return { result, args }
 `
@@ -165,9 +165,17 @@ return { result, args }
     await execute("Run the workflow")
     const first = (await rpc("list")).runs[0]
     assert.equal(first?.status, "completed", JSON.stringify(await api(`/api/session/${session.id}/context`)))
+    assert.deepEqual(first.progress, { total: 1, completed: 1, running: 0, queued: 0 })
+    assert.ok(first.finishedAt >= first.startedAt)
     const details = await rpc("get", { runId: first.id })
     assert.equal(details.source, source)
     assert.equal(details.calls[0]?.value, "Child result")
+    assert.equal(details.calls[0]?.prompt, "SCRIPT_CHILD")
+    const childTitle = details.calls[0].childTitle
+    const childrenList = await api(
+      `/api/session?parentID=${session.id}&search=${encodeURIComponent(childTitle.split("[")[1].slice(0, -1))}`,
+    )
+    assert.equal(childrenList.data[0]?.title, childTitle)
     assert.equal(details.logs[0]?.message, "verification complete")
     assert.equal(children, 1)
     await rpc("save", { runId: first.id })
@@ -185,6 +193,18 @@ return { result, args }
     const edited = (await rpc("list")).runs[0]
     assert.equal(edited.status, "completed")
     assert.equal((await rpc("get", { runId: edited.id })).calls[0]?.cached, undefined)
+    assert.equal(children, 2)
+
+    next = {
+      script: source.replace(
+        'await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })',
+        'await parallel([() => agent("Not started", { agent: "general" })])',
+      ),
+    }
+    await execute("Try an unsupported agent in a replayable workflow")
+    const failed = (await rpc("list")).runs[0]
+    assert.equal(failed.status, "failed")
+    assert.match(failed.error, /1 workflow branch failure.*Omit the agent option/s)
     assert.equal(children, 2)
 
     const { data: approveSession } = await api("/api/session", {
@@ -220,7 +240,13 @@ return { result, args }
     assert.equal(children, 2)
 
     blockedChild = Promise.withResolvers()
-    next = { script: source, background: true }
+    next = {
+      script: source.replace(
+        'const result = await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })',
+        'const result = await parallel(Array.from({ length: 5 }, () => () => agent("SCRIPT_CHILD", { label: "A" })))',
+      ),
+      background: true,
+    }
     await prompt("Start a background workflow")
     await Promise.race([
       blockedChild.promise,
@@ -229,14 +255,19 @@ return { result, args }
       }),
     ])
     const running = await until(async () =>
-      (await rpc("list")).runs.find((run) => run.status === "running" && run.jobID),
+      (await rpc("list", { activeOnly: true })).runs.find(
+        (run) => run.status === "running" && run.jobID && run.progress.running === 4 && run.progress.queued === 1,
+      ),
     )
+    assert.deepEqual(running.progress, { total: 5, completed: 0, running: 4, queued: 1, phase: "Workflow" })
     await api(`/api/experimental/job/${running.jobID}/cancel`, {})
     const cancelled = await until(async () => {
       const detail = await rpc("get", { runId: running.id })
       return detail.status !== "running" && detail
     })
     assert.equal(cancelled.status, "stopped")
+    assert.equal(cancelled.calls.length, 5)
+    assert.ok(cancelled.calls.every((call) => call.status === "interrupted"))
   } catch (error) {
     throw new Error(`${error.message}\nOpenCode logs:\n${logs}\nModel requests: ${JSON.stringify(requests)}`, {
       cause: error,

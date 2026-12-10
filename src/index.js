@@ -27,12 +27,13 @@ const checkpointInput = object(
   {
     runId: string,
     token: string,
-    action: { enum: ["start", "complete", "fail", "log"] },
+    action: { enum: ["start", "dispatch", "complete", "fail", "log"] },
     index: { type: "integer", minimum: 0, maximum: 999 },
     phase: string,
     prompt: string,
     options: { type: "object" },
     replay: { type: "boolean" },
+    queued: { type: "boolean" },
     value: {},
     message: string,
   },
@@ -111,25 +112,44 @@ export async function setup(ctx) {
         ...run,
         jobID,
         status: state === "completed" ? "completed" : state === "cancelled" ? "stopped" : "failed",
+        finishedAt: notice.time.created,
       }
     }
-    if (active(run) && part?.state.status === "error") return { ...run, status: "stopped" }
-    if (active(run) && part?.state.status === "completed" && !jobID) return { ...run, status: "failed" }
+    if (active(run) && part?.state.status === "error")
+      return { ...run, status: "stopped", finishedAt: part.time.completed ?? part.time.created }
+    if (active(run) && part?.state.status === "completed" && !jobID)
+      return { ...run, status: "failed", finishedAt: part.time.completed ?? part.time.created }
+    if (!active(run) && !run.finishedAt && !jobID && part?.time.completed)
+      return { ...run, finishedAt: part.time.completed }
     if (jobID) return { ...run, jobID }
     return run
   }
 
   const rpc = await ctx.rpc.register(Workflow, {
-    list: async ({ sessionID }) => {
+    list: async ({ sessionID, activeOnly }) => {
       const [items, workflows, messages] = await Promise.all([
         runs(sessionID),
-        files.list(),
+        activeOnly ? [] : files.list(),
         ctx.session.context({ sessionID }),
       ])
-      return {
-        runs: items.map((run) => publicRun(reconcile(run, messages))).sort((a, b) => b.startedAt - a.startedAt),
-        workflows,
-      }
+      const current = items.map((run) => reconcile(run, messages)).filter((run) => !activeOnly || active(run))
+      const summaries = await Promise.all(
+        current.map(async (run) => {
+          const calls = await scan(callPrefix(run))
+          const inFlight = calls.filter((call) => call.status === "running")
+          return {
+            ...publicRun(run),
+            progress: {
+              total: calls.length,
+              completed: calls.filter((call) => call.status === "completed").length,
+              running: active(run) ? inFlight.length : 0,
+              queued: active(run) ? calls.filter((call) => call.status === "queued").length : 0,
+              ...(inFlight.length ? { phase: inFlight.at(-1).phase } : {}),
+            },
+          }
+        }),
+      )
+      return { runs: summaries.sort((a, b) => b.startedAt - a.startedAt), workflows }
     },
     get: async ({ sessionID, runId }) => {
       const [run, messages] = await Promise.all([getRun(sessionID, runId), ctx.session.context({ sessionID })])
@@ -138,7 +158,7 @@ export async function setup(ctx) {
       return {
         ...publicRun(current, true),
         calls: calls.map((call) =>
-          !active(current) && call.status === "running" ? { ...call, status: "interrupted" } : call,
+          !active(current) && ["running", "queued"].includes(call.status) ? { ...call, status: "interrupted" } : call,
         ),
         logs: logs.sort((a, b) => a.at - b.at),
       }
@@ -169,7 +189,7 @@ export async function setup(ctx) {
       name: checkpointTool,
       options: { codemode: true },
       input: checkpointInput,
-      output: object({ hit: { type: "boolean" }, value: {} }, ["hit"]),
+      output: object({ hit: { type: "boolean" }, value: {}, childTitle: string }, ["hit"]),
       description: "Internal workflow journal. Only call through the workflow runtime.",
       execute: async (input, context) => {
         const run = await getRun(context.sessionID, input.runId)
@@ -205,23 +225,42 @@ export async function setup(ctx) {
             run.resumeFromRunId &&
             (await ctx.storage.get(callKey({ ...run, id: run.resumeFromRunId }, input.index)))
           const hit = cached?.status === "completed" && cached.fingerprint === fingerprint
+          const label = String(input.options.label ?? input.prompt).slice(0, 160)
+          // Use an exact child title to distinguish parallel calls with the same label.
+          const childTitle = hit
+            ? cached.childTitle
+            : input.queued && `${label.slice(0, 90)} [${run.id}:${input.index}]`
           await ctx.storage.set(key, {
             index: input.index,
             phase: input.phase.slice(0, 100),
-            label: String(input.options.label ?? input.prompt).slice(0, 160),
+            label,
+            ...(childTitle ? { childTitle } : {}),
             fingerprint,
-            status: hit ? "completed" : "running",
+            prompt: input.prompt,
+            ...(input.options.model ? { model: input.options.model } : {}),
+            ...(input.options.agent ? { agent: input.options.agent } : {}),
+            status: hit ? "completed" : input.queued ? "queued" : "running",
+            ...(!hit && !input.queued ? { startedAt: Date.now() } : {}),
             ...(hit ? { cached: true, value: cached.value } : {}),
           })
           await updated(run)
-          return { output: hit ? { hit: true, value: cached.value } : { hit: false } }
+          return {
+            output: hit ? { hit: true, value: cached.value } : { hit: false, ...(childTitle ? { childTitle } : {}) },
+          }
+        }
+        if (input.action === "dispatch") {
+          if (previous?.status !== "queued") throw new Error("Workflow agent call is not queued.")
+          await ctx.storage.set(key, { ...previous, status: "running", startedAt: Date.now() })
+          await updated(run)
+          return { output: { hit: false } }
         }
         if (previous?.status !== "running") throw new Error("Workflow agent call is not active.")
+        const finishedAt = Date.now()
         await ctx.storage.set(
           key,
           input.action === "complete"
-            ? { ...previous, status: "completed", value: input.value ?? null }
-            : { ...previous, status: "failed", error: String(input.message).slice(0, 1000) },
+            ? { ...previous, finishedAt, status: "completed", value: input.value ?? null }
+            : { ...previous, finishedAt, status: "failed", error: String(input.message).slice(0, 1000) },
         )
         await updated(run)
         return { output: { hit: false } }
@@ -323,7 +362,7 @@ export async function setup(ctx) {
         ...(input.background === true ? { background: true } : {}),
       }
     } catch (error) {
-      if (run) await put({ ...run, status: "failed", error: String(error.message ?? error) })
+      if (run) await put({ ...run, status: "failed", finishedAt: Date.now(), error: String(error.message ?? error) })
       throw error
     } finally {
       launching.delete(scope)
@@ -358,6 +397,7 @@ export async function setup(ctx) {
           : undefined
     await put({
       ...run,
+      finishedAt: Date.now(),
       status: error === undefined ? "completed" : "failed",
       ...(error === undefined ? {} : { error }),
     })
