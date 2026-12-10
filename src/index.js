@@ -1,0 +1,438 @@
+import { randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+import { Plugin, Skill } from "@opencode/plugin"
+import { Tool } from "@opencode/schema/tool"
+import { Workflow } from "./rpc.js"
+import { compileRun, marker } from "./runtime.js"
+import { digest, parseWorkflow, workflowFiles } from "./source.js"
+
+const id = "opencode-workflow"
+const reader = "workflow-reader"
+const readerTools = new Set(["read", "glob", "grep", "structured_output"])
+const runTool = "workflow_run"
+const checkpointTool = "workflow_checkpoint"
+const skillPath = fileURLToPath(new URL("./workflow-authoring.md", import.meta.url))
+const string = { type: "string" }
+const object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false })
+const runInput = object({
+  name: string,
+  scriptPath: string,
+  script: string,
+  args: {},
+  resumeFromRunId: string,
+  background: { type: "boolean" },
+})
+const checkpointInput = object(
+  {
+    runId: string,
+    token: string,
+    action: { enum: ["start", "dispatch", "complete", "fail", "log"] },
+    index: { type: "integer", minimum: 0, maximum: 999 },
+    phase: string,
+    prompt: string,
+    options: { type: "object" },
+    replay: { type: "boolean" },
+    queued: { type: "boolean" },
+    value: {},
+    message: string,
+  },
+  ["runId", "token", "action"],
+)
+const launching = new Set()
+const active = (run) => run.status === "awaiting approval" || run.status === "running"
+
+const canonical = (value) => {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonical(value[key])]),
+    )
+  return value
+}
+
+function bounds(options) {
+  const concurrency = options.concurrency ?? 4
+  const maximumCalls = options.maximumCalls ?? 100
+  if (
+    !Number.isInteger(concurrency) ||
+    concurrency < 1 ||
+    concurrency > 64 ||
+    !Number.isInteger(maximumCalls) ||
+    maximumCalls < 1 ||
+    maximumCalls > 1000
+  ) {
+    throw new Error("Expected concurrency 1–64 and maximumCalls 1–1000.")
+  }
+  return { concurrency, maximumCalls }
+}
+
+function publicRun(run, includeSource = false) {
+  const { token, source, ...info } = run
+  return includeSource ? { ...info, source } : info
+}
+
+export async function setup(ctx) {
+  const settings = { ...bounds(ctx.options), reader }
+  const files = workflowFiles(ctx.location.project.directory)
+  const prefix = `workflows/${digest(JSON.stringify([ctx.location.project.id, ctx.location.directory, ctx.location.workspaceID]))}/`
+  const runKey = (sessionID, runId) => `${prefix}${sessionID}/runs/${runId}`
+  const callPrefix = (run) => `${prefix}${run.sessionID}/calls/${run.id}/`
+  const callKey = (run, index) => `${callPrefix(run)}${String(index).padStart(4, "0")}`
+  const getRun = async (sessionID, runId) => {
+    const run = await ctx.storage.get(runKey(sessionID, runId))
+    if (!run) throw new Error(`Workflow run ${runId} was not found in this session.`)
+    return run
+  }
+  async function scan(prefix) {
+    const entries = []
+    let after
+    do {
+      const page = await ctx.storage.scan({ prefix, after, limit: 100 })
+      entries.push(...page.entries.map((entry) => entry.value))
+      after = page.next
+    } while (after)
+    return entries
+  }
+  const runs = (sessionID) => scan(runKey(sessionID, ""))
+
+  // The transcript is authoritative after a stop, a background receipt, or a server restart.
+  function reconcile(run, messages) {
+    const part = messages
+      .find((message) => message.id === run.messageID && message.type === "assistant")
+      ?.content.find((item) => item.type === "tool" && item.id === run.callID)
+    const jobID = part?.state.metadata?.jobID ?? part?.state.data?.runID ?? run.jobID
+    const notice =
+      jobID && messages.find((message) => message.type === "synthetic" && message.metadata?.jobID === jobID)
+    if (notice) {
+      const state = notice.metadata.state
+      return {
+        ...run,
+        jobID,
+        status: state === "completed" ? "completed" : state === "cancelled" ? "stopped" : "failed",
+        finishedAt: notice.time.created,
+      }
+    }
+    if (active(run) && part?.state.status === "error")
+      return { ...run, status: "stopped", finishedAt: part.time.completed ?? part.time.created }
+    if (active(run) && part?.state.status === "completed" && !jobID)
+      return { ...run, status: "failed", finishedAt: part.time.completed ?? part.time.created }
+    if (!active(run) && !run.finishedAt && !jobID && part?.time.completed)
+      return { ...run, finishedAt: part.time.completed }
+    if (jobID) return { ...run, jobID }
+    return run
+  }
+
+  const rpc = await ctx.rpc.register(Workflow, {
+    list: async ({ sessionID, activeOnly }) => {
+      const [items, workflows, messages] = await Promise.all([
+        runs(sessionID),
+        activeOnly ? [] : files.list(),
+        ctx.session.context({ sessionID }),
+      ])
+      const current = items.map((run) => reconcile(run, messages)).filter((run) => !activeOnly || active(run))
+      const summaries = await Promise.all(
+        current.map(async (run) => {
+          const calls = await scan(callPrefix(run))
+          const inFlight = calls.filter((call) => call.status === "running")
+          return {
+            ...publicRun(run),
+            progress: {
+              total: calls.length,
+              completed: calls.filter((call) => call.status === "completed").length,
+              running: active(run) ? inFlight.length : 0,
+              queued: active(run) ? calls.filter((call) => call.status === "queued").length : 0,
+              ...(inFlight.length ? { phase: inFlight.at(-1).phase } : {}),
+            },
+          }
+        }),
+      )
+      return { runs: summaries.sort((a, b) => b.startedAt - a.startedAt), workflows }
+    },
+    get: async ({ sessionID, runId }) => {
+      const [run, messages] = await Promise.all([getRun(sessionID, runId), ctx.session.context({ sessionID })])
+      const [calls, logs] = await Promise.all([scan(callPrefix(run)), scan(`${prefix}${sessionID}/logs/${runId}/`)])
+      const current = reconcile(run, messages)
+      return {
+        ...publicRun(current, true),
+        calls: calls.map((call) =>
+          !active(current) && ["running", "queued"].includes(call.status) ? { ...call, status: "interrupted" } : call,
+        ),
+        logs: logs.sort((a, b) => a.at - b.at),
+      }
+    },
+    save: async ({ sessionID, runId }) => {
+      const run = await getRun(sessionID, runId)
+      return { path: await files.save(parseWorkflow(run.source)) }
+    },
+  })
+  const updated = (run) => rpc.events.emit("updated", { sessionID: run.sessionID, runId: run.id })
+  const put = async (run) => {
+    await ctx.storage.set(runKey(run.sessionID, run.id), run)
+    await updated(run)
+  }
+
+  await ctx.tool.transform((tools) => {
+    tools.add({
+      name: runTool,
+      options: { codemode: false },
+      input: runInput,
+      description:
+        "Run an explicitly requested workflow in native Code Mode. Provide one of inline script, name, or project scriptPath; optionally pass JSON args, resumeFromRunId, or background (requires full_codemode). With only resumeFromRunId, reuse the saved source and args.",
+      execute: async () => {
+        throw new Tool.Error({ message: "Workflow execution requires native Code Mode in this session." })
+      },
+    })
+    tools.add({
+      name: checkpointTool,
+      options: { codemode: true },
+      input: checkpointInput,
+      output: object({ hit: { type: "boolean" }, value: {}, childTitle: string }, ["hit"]),
+      description: "Internal workflow journal. Only call through the workflow runtime.",
+      execute: async (input, context) => {
+        const run = await getRun(context.sessionID, input.runId)
+        if (
+          !context.codemode ||
+          run.token !== input.token ||
+          run.messageID !== context.messageID ||
+          run.status !== "running"
+        ) {
+          throw new Tool.Error({ message: "This call is not part of an active workflow." })
+        }
+        if (input.action === "log") {
+          // Logs are kept separately so parallel checkpoints never overwrite the run record.
+          const key = `${prefix}${run.sessionID}/logs/${run.id}/${randomUUID()}`
+          await ctx.storage.set(key, {
+            phase: input.phase,
+            message: String(input.message).slice(0, 1000),
+            at: Date.now(),
+          })
+          await updated(run)
+          return { output: { hit: false } }
+        }
+        if (!Number.isInteger(input.index) || input.index >= settings.maximumCalls)
+          throw new Error("Invalid workflow call index.")
+        const key = callKey(run, input.index)
+        const previous = await ctx.storage.get(key)
+        if (input.action === "start") {
+          if (typeof input.prompt !== "string" || typeof input.phase !== "string" || !input.options)
+            throw new Error("Invalid workflow agent call.")
+          const fingerprint = digest(JSON.stringify(canonical({ prompt: input.prompt, options: input.options })))
+          const cached =
+            input.replay &&
+            run.resumeFromRunId &&
+            (await ctx.storage.get(callKey({ ...run, id: run.resumeFromRunId }, input.index)))
+          const hit = cached?.status === "completed" && cached.fingerprint === fingerprint
+          const label = String(input.options.label ?? input.prompt).slice(0, 160)
+          // Use an exact child title to distinguish parallel calls with the same label.
+          const childTitle = hit
+            ? cached.childTitle
+            : input.queued && `${label.slice(0, 90)} [${run.id}:${input.index}]`
+          await ctx.storage.set(key, {
+            index: input.index,
+            phase: input.phase.slice(0, 100),
+            label,
+            ...(childTitle ? { childTitle } : {}),
+            fingerprint,
+            prompt: input.prompt,
+            ...(input.options.model ? { model: input.options.model } : {}),
+            ...(input.options.agent ? { agent: input.options.agent } : {}),
+            status: hit ? "completed" : input.queued ? "queued" : "running",
+            ...(!hit && !input.queued ? { startedAt: Date.now() } : {}),
+            ...(hit ? { cached: true, value: cached.value } : {}),
+          })
+          await updated(run)
+          return {
+            output: hit ? { hit: true, value: cached.value } : { hit: false, ...(childTitle ? { childTitle } : {}) },
+          }
+        }
+        if (input.action === "dispatch") {
+          if (previous?.status !== "queued") throw new Error("Workflow agent call is not queued.")
+          await ctx.storage.set(key, { ...previous, status: "running", startedAt: Date.now() })
+          await updated(run)
+          return { output: { hit: false } }
+        }
+        if (previous?.status !== "running") throw new Error("Workflow agent call is not active.")
+        const finishedAt = Date.now()
+        await ctx.storage.set(
+          key,
+          input.action === "complete"
+            ? { ...previous, finishedAt, status: "completed", value: input.value ?? null }
+            : { ...previous, finishedAt, status: "failed", error: String(input.message).slice(0, 1000) },
+        )
+        await updated(run)
+        return { output: { hit: false } }
+      },
+    })
+  })
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    if (event.agent === reader && !readerTools.has(event.tool)) {
+      throw new Tool.Error({ message: "Replayable workflow agents can only read project data and return a result." })
+    }
+    if (event.tool !== runTool || event.codemode || !event.info) return
+    const input = event.input
+    if (
+      !input ||
+      typeof input !== "object" ||
+      Array.isArray(input) ||
+      Object.keys(input).some((key) => !Object.hasOwn(runInput.properties, key))
+    )
+      throw new Tool.Error({ message: "Invalid workflow input." })
+    const refs = [input.name, input.scriptPath, input.script].filter((value) => value !== undefined)
+    if (
+      refs.length > 1 ||
+      refs.some((value) => typeof value !== "string") ||
+      (input.resumeFromRunId !== undefined && !/^[a-f0-9-]{36}$/.test(input.resumeFromRunId)) ||
+      (input.background !== undefined && typeof input.background !== "boolean")
+    )
+      throw new Tool.Error({ message: "Provide at most one workflow source and a valid run ID." })
+
+    const scope = runKey(event.sessionID, "")
+    if (launching.has(scope))
+      throw new Tool.Error({ message: "A workflow is already awaiting approval in this session." })
+    launching.add(scope)
+    let run
+    try {
+      const [items, messages] = await Promise.all([
+        runs(event.sessionID),
+        ctx.session.context({ sessionID: event.sessionID }),
+      ])
+      if (items.some((item) => active(reconcile(item, messages))))
+        throw new Tool.Error({
+          message: "Stop or finish the active workflow before launching another in this session.",
+        })
+      const previous = input.resumeFromRunId && (await getRun(event.sessionID, input.resumeFromRunId))
+      if (!refs.length && !previous)
+        throw new Tool.Error({ message: "Provide a workflow name, path, inline script, or resumeFromRunId." })
+      const workflow =
+        input.name !== undefined || input.scriptPath !== undefined
+          ? await files.load(input.name ?? input.scriptPath)
+          : parseWorkflow(input.script ?? previous.source)
+      if (previous && (!previous.meta.replayable || !workflow.meta.replayable)) {
+        throw new Tool.Error({ message: "Both workflow revisions must opt into read-only replay." })
+      }
+      // A different parent policy or model can change agent output even with the same prompt.
+      const session = await ctx.session.get({ sessionID: event.sessionID })
+      const identity = digest(
+        JSON.stringify(canonical({ agent: event.agent, model: session.model, permissions: session.permissions })),
+      )
+      if (previous && previous.identity !== identity)
+        throw new Tool.Error({ message: "The session model, agent, or permissions changed; start a fresh run." })
+      const args = input.args === undefined ? previous?.args : input.args
+      if (args !== undefined && Buffer.byteLength(JSON.stringify(args)) > 64 * 1024)
+        throw new Tool.Error({ message: "Workflow args must be under 64 KiB." })
+      run = {
+        id: randomUUID(),
+        token: randomUUID(),
+        sessionID: event.sessionID,
+        messageID: event.messageID,
+        callID: event.id,
+        source: workflow.source,
+        sha256: workflow.sha256,
+        meta: workflow.meta,
+        identity,
+        status: "awaiting approval",
+        startedAt: Date.now(),
+        ...(args === undefined ? {} : { args }),
+        ...(previous ? { resumeFromRunId: previous.id } : {}),
+      }
+      await put(run)
+      await ctx.permission.assert({
+        sessionID: event.sessionID,
+        agent: event.agent,
+        source: { type: "tool", messageID: event.messageID, id: event.id },
+        action: runTool,
+        resources: [`${workflow.meta.name}@${workflow.sha256}`],
+        save: [],
+        metadata: {
+          title: workflow.meta.name,
+          description: workflow.meta.description,
+          phases: workflow.meta.phases ?? [],
+          source: workflow.source,
+          runId: run.id,
+        },
+      })
+      await put({ ...run, status: "running" })
+      event.tool = "execute"
+      event.input = {
+        code: compileRun(workflow, run, settings),
+        ...(input.background === true ? { background: true } : {}),
+      }
+    } catch (error) {
+      if (run) await put({ ...run, status: "failed", finishedAt: Date.now(), error: String(error.message ?? error) })
+      throw error
+    } finally {
+      launching.delete(scope)
+    }
+  })
+
+  await ctx.agent.transform((agents) =>
+    agents.update(reader, (agent) => {
+      agent.mode = "subagent"
+      agent.description = "Reads project files for a replayable workflow."
+      agent.system = "Use read-only project tools to complete the assigned task. Return only the requested result."
+      agent.permissions = [
+        { action: "*", resource: "*", effect: "deny" },
+        ...["read", "glob", "grep"].map((action) => ({ action, resource: "*", effect: "allow" })),
+        { action: "read", resource: "*.env", effect: "ask" },
+        { action: "read", resource: "*.env.*", effect: "ask" },
+        { action: "read", resource: "*.env.example", effect: "allow" },
+      ]
+    }),
+  )
+  await ctx.tool.hook("execute.after", async (event) => {
+    const runId =
+      event.tool === "execute" && typeof event.input?.code === "string" && marker.exec(event.input.code)?.[1]
+    if (!runId) return
+    const run = await ctx.storage.get(runKey(event.sessionID, runId))
+    if (!run || run.callID !== event.id || !active(run)) return
+    const error =
+      event.status === "error"
+        ? event.error.message
+        : event.result.output?.error
+          ? event.result.output.output
+          : undefined
+    await put({
+      ...run,
+      finishedAt: Date.now(),
+      status: error === undefined ? "completed" : "failed",
+      ...(error === undefined ? {} : { error }),
+    })
+    if (event.status === "completed") {
+      event.result = {
+        ...event.result,
+        content: [...event.result.content, { type: "text", text: `Workflow run ID: ${run.id}` }],
+      }
+    }
+  })
+
+  const content = await readFile(skillPath, "utf8")
+  await ctx.skill.transform((skills) =>
+    skills.add({
+      id: Skill.ID.make("workflow-authoring"),
+      name: Skill.Name.make("workflow-authoring"),
+      description: "Author dynamic JavaScript workflows for an explicitly requested multi-agent task.",
+      path: Skill.Info.fields.path.make(skillPath),
+      content,
+    }),
+  )
+  await ctx.command.transform((commands) =>
+    commands.add({
+      name: "workflow",
+      description: "Author, run, or replay a dynamic workflow",
+      execute: async ({ sessionID, prompt, delivery }) => {
+        await ctx.session.prompt({
+          ...prompt,
+          sessionID,
+          delivery,
+          text: `${prompt.text}\n\nUse the workflow-authoring skill and the workflow_run tool for this explicit request.`,
+        })
+      },
+    }),
+  )
+}
+
+export default Plugin.define({ id, setup })

@@ -1,0 +1,26 @@
+{
+  "name": "opencode-workflow-plugin",
+  "version": "0.1.0",
+  "description": "Author, save, and replay dynamic workflows in OpenCode Code Mode",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js",
+    "./rpc": "./src/rpc.js",
+    "./tui": "./src/tui.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@opencode/schema": "2.5.1",
+    "acorn": "^8.15.0"
+  }
+}
