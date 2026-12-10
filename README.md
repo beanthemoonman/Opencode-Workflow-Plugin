@@ -1,0 +1,59 @@
+# OpenCode Workflow Plugin
+
+Author a JavaScript script for a multi-agent task, run it in OpenCode’s native Code Mode, and save useful scripts for reuse. Read-only workflows can replay the completed prefix of a previous run, including after you edit the script.
+
+## Install locally
+
+Use OpenCode **2.5.1** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["C:/development/opencode/Opencode-Workflow-Plugin"],
+  "experimental": {
+    "codemode_agents": true,
+    "full_codemode": true,
+  },
+}
+```
+
+`codemode_agents` enables native agent calls. `full_codemode` enables background runs and targeted cancellation. Use an agent and model with tool calling and permission to use Code Mode. OpenCode evaluates the `workflow_run` permission against `<name>@<source-sha256>` and still checks the permissions for the script’s tools and agents. If you already have a broad allow rule and want an approval for every run, add a final `workflow_run` rule with resource `*` and effect `ask`.
+
+## Use it
+
+1. In a session, enter `/workflow Map the documentation in docs and verify each summary`. The authoring skill guides OpenCode to scout the project and write a script for the work it finds.
+2. Approve the run through OpenCode’s permission UI. The request carries the workflow description, declared phases, hash, and exact source. The run is also listed in `/workflows`, where you can inspect the source.
+3. Open `/workflows` to inspect completed or running work, view per-agent results and logs, or stop a background job. For a foreground run, use OpenCode’s normal stop control.
+4. Choose **Save to project** to keep the exact source as `.opencode/workflows/<name>.js`. Edit the file as needed. Use `/workflow run <name>` or select the saved workflow in `/workflows`. Saving won’t overwrite an existing file.
+
+The `/workflow` command asks the session model to make the tool call. The plugin reads and executes the saved body itself; it doesn’t ask the model to rewrite the body for a rerun.
+
+## Script contract
+
+```js
+export const meta = {
+  name: "map-docs",
+  description: "Summarize each documentation section and verify its summary",
+  replayable: true,
+  phases: [{ title: "Summarize" }, { title: "Verify" }],
+}
+
+return await pipeline(
+  args?.directories ?? ["docs"],
+  (directory) => agent(`Summarize ${directory} and cite paths.`, { phase: "Summarize", label: directory }),
+  (summary, directory) =>
+    agent(`Check this summary against ${directory}:\n${summary}`, { phase: "Verify", label: directory }),
+)
+```
+
+`workflow_run` accepts one of `script`, `name`, or a project-relative `scriptPath` under `.opencode/workflows/`, plus optional JSON `args`, `background`, and `resumeFromRunId`. With only `resumeFromRunId`, it reuses the stored source and arguments. A new source and `resumeFromRunId` replay an edited workflow. Runs and results are stored by project, location, and session. SHA-256 identifies the exact source revision; replay matches individual calls by order and normalized inputs.
+
+`agent()` supports OpenCode’s `agent`, `label`, `model`, `schema`, and `retries`, plus a workflow `phase`. `pipeline()` advances each item as soon as its previous stage finishes. `parallel()` waits for the full group and returns results in input order. Both helpers put `null` in a failed slot. `phase()` changes the default phase; use an explicit phase inside concurrent branches. `await log(text)` records a progress entry.
+
+Replay is opt-in (`replayable: true`). Replayable scripts use the plugin’s `workflow-reader` and have no direct tool catalog, shell, file or network access. Relaunch in the same session to reuse completed calls up to the first changed, failed, or unfinished call. Start a fresh run if you need fresh answers from changed project files. Workflows that change anything can be rerun from the saved source, but their results cannot be replayed.
+
+The default limits are four concurrent agents and 100 calls per run. Override them on the plugin entry with `options: { "concurrency": 8, "maximumCalls": 200 }` if needed. Nested workflows, per-agent restart controls, token budgets, and worktree isolation are outside this release.
+
+## Verify
+
+Run `npm test` for parser, file, argument, pipeline, and replay tests. Set `WORKFLOW_TEST_OPENCODE` to the absolute path of the OpenCode 2.5.1 executable to include the integration test. It starts an isolated OpenCode server and a local fake model, so it uses no provider account. The `./rpc` export exposes session-scoped `list`, `get`, `save`, and the `updated` event for other clients.
