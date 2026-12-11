@@ -3,6 +3,7 @@ import { test } from "node:test"
 import {
   active,
   childSearch,
+  deletable,
   elapsed,
   findChild,
   groupPhases,
@@ -89,6 +90,14 @@ test("enables replay only for finished replayable runs and stop only for active 
   assert.equal(Boolean(stoppable({ status: "running", meta })), false)
   assert.equal(Boolean(stoppable({ status: "completed", jobID: "job_1", meta })), false)
   assert.equal(Boolean(stoppable(undefined)), false)
+
+  // Deleting an active run would orphan its records; remove() refuses it server-side too.
+  assert.equal(deletable({ status: "completed", meta }), true)
+  assert.equal(deletable({ status: "failed", meta }), true)
+  assert.equal(deletable({ status: "stopped", meta }), true)
+  assert.equal(deletable({ status: "running", jobID: "job_1", meta }), false)
+  assert.equal(deletable({ status: "awaiting approval", meta }), false)
+  assert.equal(deletable(undefined), false)
 })
 
 test("finds the child session by its full title when two calls share a label", () => {

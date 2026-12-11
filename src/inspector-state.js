@@ -30,6 +30,7 @@ export const visible = (items, selected, limit) => {
 
 export const replayable = (run) => run?.meta.replayable && !active(run)
 export const stoppable = (run) => active(run) && run?.jobID
+export const deletable = (run) => Boolean(run) && !active(run)
 
 // Child titles end in "[runId:index]"; search on that suffix, then match the full title.
 export const childSearch = (title) => title.slice(title.lastIndexOf("[") + 1, -1)
