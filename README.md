@@ -4,7 +4,7 @@ Author a JavaScript script for a multi-agent task, run it in OpenCode’s native
 
 ## Install locally
 
-Use OpenCode **2.5.1 or a later 2.5.x** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
+Use OpenCode **2.4.6 through 2.5.x** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
 
 ```jsonc
 {
@@ -21,7 +21,7 @@ Use OpenCode **2.5.1 or a later 2.5.x** and Node **22.19 or newer** for npm comm
 
 Use an agent and model with tool calling and permission to use Code Mode. OpenCode evaluates the `workflow_run` permission against `<name>@<source-sha256>` and still checks the permissions for the script’s tools and agents. If you already have a broad allow rule and want an approval for every run, add a final `workflow_run` rule with resource `*` and effect `ask`.
 
-The plugin relies on experimental OpenCode APIs, so it only loads on OpenCode 2.5.1 through 2.x. On 2.6 or later it loads, but it logs a warning because only 2.5.x is tested. CI runs the tests against 2.5.1 on every push and against the latest OpenCode release on every push and every Monday. A failure on the latest leg is an early warning and doesn't block merges.
+The plugin relies on experimental OpenCode APIs, so it only loads on OpenCode 2.4.6 through 2.x. Code Mode's `agent()` first shipped in 2.4.3, and on 2.4.3 through 2.4.5, stopping a background run leaves it stuck as running. On 2.6 or later the plugin loads, but it logs a warning because only 2.4.6 through 2.5.x are tested. CI runs the tests against 2.4.6 and 2.5.1 on every push, and against the latest OpenCode release on every push and every Monday. A failure on the latest leg is an early warning and doesn't block merges.
 
 ## Use it
 
