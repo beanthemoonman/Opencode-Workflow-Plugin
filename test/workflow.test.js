@@ -137,6 +137,21 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   await assert.rejects(api.agent("D"), /call limit/)
 })
 
+test("keeps the result and logs a warning when calls exceed maximumCalls", async () => {
+  const logs = []
+  const workflow = parseWorkflow(`${header}return await parallel(["A", "B", "C"].map((prompt) => () => agent(prompt)))`)
+  const code = compileRun(workflow, { id: "test", token: "token" }, { concurrency: 1, maximumCalls: 2 })
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  const tools = {
+    workflow_checkpoint: async (event) => {
+      if (event.action === "log") logs.push(event.message)
+      return { hit: false }
+    },
+  }
+  assert.deepEqual(await new AsyncFunction("agent", "tools", code)(async (prompt) => prompt, tools), ["A", "B", null])
+  assert.ok(logs.some((message) => /call limit \(2\) reached/.test(message)))
+})
+
 test("deletes a finished run's records, refuses an active run, and clears a deleted session", async () => {
   const directory = tmpdir()
   const prefix = `workflows/${digest(JSON.stringify(["project", directory, undefined]))}/`
