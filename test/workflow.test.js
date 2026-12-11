@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -103,4 +104,49 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   assert.deepEqual(decisions, [true, true, false])
   assert.deepEqual(invoked, ["B", "C"])
   await assert.rejects(api.agent("D"), /call limit/)
+})
+
+test("replays an unchanged pipeline whose second stage started in completion order", async () => {
+  const store = new Map()
+  let checkpointTool
+  const noop = async () => {}
+  await plugin.setup({
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "p", directory: tmpdir() }, directory: "d", workspaceID: "w" },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).sort().map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: { register: async () => ({ events: { emit: noop } }) },
+    tool: { transform: async (fn) => fn({ add: (tool) => tool.name === "workflow_checkpoint" && (checkpointTool = tool) }), hook: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+  })
+  const runs = []
+  const execute = async (resumeFromRunId, nativeAgent) => {
+    const run = { id: randomUUID(), token: "token", sessionID: "s", messageID: "m", status: "running", ...(resumeFromRunId ? { resumeFromRunId } : {}) }
+    store.set(`workflows/${digest(JSON.stringify(["p", "d", "w"]))}/s/runs/${run.id}`, run)
+    runs.push(run.id)
+    const api = helpers(
+      nativeAgent,
+      async (event) => (await checkpointTool.execute({ ...event, runId: run.id, token: run.token }, { sessionID: "s", messageID: "m", codemode: true })).output,
+      { concurrency: 2, maximumCalls: 10, resume: Boolean(resumeFromRunId) },
+    )
+    return api.pipeline(["a", "b"], (item) => api.agent(`read ${item}`), (result) => api.agent(`verify ${result}`))
+  }
+  const bRead = Promise.withResolvers()
+  const first = await execute(undefined, async (prompt) => {
+    if (prompt === "read a") await bRead.promise
+    if (prompt === "read b") bRead.resolve()
+    return prompt.split(" ")[1]
+  })
+  assert.deepEqual(first, ["a", "b"])
+  const live = []
+  assert.deepEqual(await execute(runs[0], async (prompt) => live.push(prompt) && "live"), ["a", "b"])
+  assert.deepEqual(live, [])
 })

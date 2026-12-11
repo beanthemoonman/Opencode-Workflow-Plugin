@@ -232,10 +232,17 @@ export async function setup(ctx) {
           if (typeof input.prompt !== "string" || typeof input.phase !== "string" || !input.options)
             throw new Error("Invalid workflow agent call.")
           const fingerprint = digest(JSON.stringify(canonical({ prompt: input.prompt, options: input.options })))
+          // Pipeline stages start in completion order, so match the Nth call with this fingerprint, not the index.
+          const matching = async (id) =>
+            (await scan(callPrefix({ ...run, id })))
+              .filter((call) => call.fingerprint === fingerprint)
+              .sort((a, b) => a.index - b.index)
           const cached =
             input.replay &&
             run.resumeFromRunId &&
-            (await ctx.storage.get(callKey({ ...run, id: run.resumeFromRunId }, input.index)))
+            (await matching(run.resumeFromRunId))[
+              (await matching(run.id)).filter((call) => call.index < input.index).length
+            ]
           const hit = cached?.status === "completed" && cached.fingerprint === fingerprint
           const label = String(input.options.label ?? input.prompt).slice(0, 160)
           // Use an exact child title to distinguish parallel calls with the same label.
