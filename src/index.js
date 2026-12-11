@@ -111,6 +111,15 @@ export async function setup(ctx) {
     return entries
   }
   const runs = (sessionID) => scan(runKey(sessionID, ""))
+  // Replay matching state per running run, loaded once; after a restart it is rebuilt from the stored calls.
+  const replays = new Map()
+  const loadReplay = async (run) => {
+    const [calls, current] = await Promise.all(
+      [run.resumeFromRunId, run.id].map((id) => scan(callPrefix({ ...run, id }))),
+    )
+    const group = (items) => Map.groupBy(items.sort((a, b) => a.index - b.index), (call) => call.fingerprint)
+    return { calls: group(calls), started: new Map([...group(current)].map(([key, items]) => [key, items.length])) }
+  }
   // Keys are collected before removal so deletes never shift a scan cursor.
   const removeAll = async (keys) => Promise.all(keys.map((key) => ctx.storage.remove(key)))
   async function removeRun(run) {
@@ -257,11 +266,17 @@ export async function setup(ctx) {
           if (typeof input.prompt !== "string" || typeof input.phase !== "string" || !input.options)
             throw new Error("Invalid workflow agent call.")
           const fingerprint = digest(JSON.stringify(canonical({ prompt: input.prompt, options: input.options })))
-          const cached =
-            input.replay &&
-            run.resumeFromRunId &&
-            (await ctx.storage.get(callKey({ ...run, id: run.resumeFromRunId }, input.index)))
+          // Pipeline stages start in completion order, so match the Nth call with this fingerprint, not the index.
+          let cached
+          if (input.replay && run.resumeFromRunId) {
+            if (!replays.has(run.id)) replays.set(run.id, loadReplay(run))
+            const { calls, started } = await replays.get(run.id)
+            const count = started.get(fingerprint) ?? 0
+            started.set(fingerprint, count + 1)
+            cached = calls.get(fingerprint)?.[count]
+          }
           const hit = cached?.status === "completed" && cached.fingerprint === fingerprint
+          if (!hit) replays.delete(run.id)
           const label = String(input.options.label ?? input.prompt).slice(0, 160)
           // Use an exact child title to distinguish parallel calls with the same label.
           const childTitle = hit
@@ -424,6 +439,7 @@ export async function setup(ctx) {
     const runId =
       event.tool === "execute" && typeof event.input?.code === "string" && marker.exec(event.input.code)?.[1]
     if (!runId) return
+    replays.delete(runId)
     const run = await ctx.storage.get(runKey(event.sessionID, runId))
     if (!run || run.callID !== event.id || !active(run)) return
     const error =

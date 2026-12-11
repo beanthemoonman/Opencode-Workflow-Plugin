@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -135,6 +136,72 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   assert.deepEqual(decisions, [true, true, false])
   assert.deepEqual(invoked, ["B", "C"])
   await assert.rejects(api.agent("D"), /call limit/)
+})
+
+test("replays an unchanged pipeline whose second stage started in completion order", async () => {
+  const store = new Map()
+  const scans = []
+  const noop = async () => {}
+  // Each instance stands for one plugin process sharing the same storage.
+  const start = async () => {
+    let checkpointTool
+    await plugin.setup({
+      app: { version: "" },
+      options: {},
+      location: { project: { id: "p", directory: tmpdir() }, directory: "d", workspaceID: "w" },
+      storage: {
+        get: async (key) => store.get(key),
+        set: async (key, value) => void store.set(key, value),
+        scan: async ({ prefix }) => {
+          scans.push(prefix)
+          return { entries: [...store].filter(([key]) => key.startsWith(prefix)).sort().map(([key, value]) => ({ key, value })) }
+        },
+      },
+      rpc: { register: async () => ({ events: { emit: noop } }) },
+      tool: { transform: async (fn) => fn({ add: (tool) => tool.name === "workflow_checkpoint" && (checkpointTool = tool) }), hook: noop },
+      agent: { transform: noop },
+      skill: { transform: noop },
+      command: { transform: noop },
+    })
+    return checkpointTool
+  }
+  const runs = []
+  const pipeline = (api) => api.pipeline(["a", "b"], (item) => api.agent(`read ${item}`), (result) => api.agent(`verify ${result}`))
+  const execute = async (resumeFromRunId, nativeAgent, tools, body = pipeline) => {
+    const run = { id: randomUUID(), token: "token", sessionID: "s", messageID: "m", status: "running", ...(resumeFromRunId ? { resumeFromRunId } : {}) }
+    store.set(`workflows/${digest(JSON.stringify(["p", "d", "w"]))}/s/runs/${run.id}`, run)
+    runs.push(run.id)
+    let starts = 0
+    const api = helpers(
+      nativeAgent,
+      async (event) => {
+        if (event.action === "start") starts++
+        const tool = tools[Math.min(starts, tools.length) - 1]
+        return (await tool.execute({ ...event, runId: run.id, token: run.token }, { sessionID: "s", messageID: "m", codemode: true })).output
+      },
+      { concurrency: 2, maximumCalls: 10, resume: Boolean(resumeFromRunId) },
+    )
+    return body(api)
+  }
+  const host = await start()
+  const bRead = Promise.withResolvers()
+  const first = await execute(undefined, async (prompt) => {
+    if (prompt === "read a") await bRead.promise
+    if (prompt === "read b") bRead.resolve()
+    return prompt.split(" ")[1]
+  }, [host])
+  assert.deepEqual(first, ["a", "b"])
+  const live = []
+  const record = async (prompt) => live.push(prompt) && "live"
+  assert.deepEqual(await execute(runs[0], record, [host]), ["a", "b"])
+  assert.equal(scans.filter((prefix) => prefix.includes(runs[0])).length, 1)
+  assert.deepEqual(live, [])
+  // A restart after the first start must rebuild the per-fingerprint count from storage.
+  const same = (api) => api.parallel([() => api.agent("same"), () => api.agent("same")])
+  let n = 0
+  assert.deepEqual(await execute(undefined, async (prompt) => `${prompt} ${n++}`, [host], same), ["same 0", "same 1"])
+  assert.deepEqual(await execute(runs.at(-1), record, [host, await start()], same), ["same 0", "same 1"])
+  assert.deepEqual(live, [])
 })
 
 test("keeps the result and logs a warning when calls exceed maximumCalls", async () => {
