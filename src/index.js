@@ -74,7 +74,19 @@ function publicRun(run, includeSource = false) {
   return includeSource ? { ...info, source } : info
 }
 
+// Tested against 2.5.1; a newer 2.x minor may change the experimental Code Mode APIs the plugin uses.
+export function checkVersion(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version)
+  if (!match) return // Dev and test builds report an empty or non-release version.
+  const [major, minor, patch] = match.slice(1).map(Number)
+  if (major === 0) return
+  if (major !== 2 || minor < 5 || (minor === 5 && patch < 1))
+    throw new Error(`opencode-workflow supports OpenCode 2.5.1 through 2.x; this is ${version}.`)
+  if (minor > 5) console.warn(`opencode-workflow is tested with OpenCode 2.5.x; ${version} may break it.`)
+}
+
 export async function setup(ctx) {
+  checkVersion(ctx.app.version)
   const settings = { ...bounds(ctx.options), reader }
   const files = workflowFiles(ctx.location.project.directory)
   const prefix = `workflows/${digest(JSON.stringify([ctx.location.project.id, ctx.location.directory, ctx.location.workspaceID]))}/`
