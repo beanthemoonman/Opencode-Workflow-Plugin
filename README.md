@@ -56,7 +56,7 @@ return await pipeline(
 
 Replay is opt-in (`replayable: true`). Replayable scripts use the plugin’s `workflow-reader` and have no direct tool catalog, shell, file or network access. Relaunch in the same session to reuse completed calls up to the first changed, failed, or unfinished call. Start a fresh run if you need fresh answers from changed project files. Workflows that change anything can be rerun from the saved source, but their results cannot be replayed.
 
-The default limits are four concurrent agents and 100 calls per run. Override them on the plugin entry with `options: { "concurrency": 8, "maximumCalls": 200 }` if needed. Nested workflows, per-agent restart controls, token budgets, and worktree isolation are outside this release.
+The default limits are four concurrent agents and 100 calls per run. A call past the limit throws like a failed call, so `parallel()` and `pipeline()` return `null` in its slot; the run keeps its result and logs that calls were skipped. Override them on the plugin entry with `options: { "concurrency": 8, "maximumCalls": 200 }` if needed. Nested workflows, per-agent restart controls, token budgets, and worktree isolation are outside this release.
 
 ## Verify
 

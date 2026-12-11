@@ -96,7 +96,13 @@ export function helpers(nativeAgent, checkpoint, config) {
       return checkpoint({ action: "log", phase: title, message: String(message) })
     },
     async finish() {
-      if (overflow) throw new Error("Workflow agent call limit reached; some calls were skipped.")
+      // Keep the partial result: the completed calls already spent their tokens.
+      if (overflow)
+        await checkpoint({
+          action: "log",
+          phase: "Workflow",
+          message: `Workflow agent call limit (${config.maximumCalls}) reached; some calls were skipped.`,
+        })
       if (!failures) return
       const message = `${failures} workflow branch failure(s). First error: ${firstFailure}`
       if (!completed) throw new Error(message)
