@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url"
 
 const binary = process.env.WORKFLOW_TEST_OPENCODE
 
-test("OpenCode runs, saves, replays, approves, and cancels workflows", { skip: !binary, timeout: 60_000 }, async () => {
+test("OpenCode runs, saves, replays, approves, cancels, and deletes workflows", { skip: !binary, timeout: 60_000 }, async () => {
   const root = await mkdtemp(path.join(process.env.WORKFLOW_TEST_TMP ?? tmpdir(), "workflow-opencode-"))
   const source = `export const meta = { name: "demo", description: "Demo", replayable: true }
 const result = await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })
@@ -260,6 +260,8 @@ return { result, args }
       ),
     )
     assert.deepEqual(running.progress, { total: 5, completed: 0, running: 4, queued: 1, phase: "Workflow" })
+    await assert.rejects(rpc("remove", { runId: running.id }), /rpc\.internal/)
+    assert.equal((await rpc("get", { runId: running.id })).calls.length, 5)
     await api(`/api/experimental/job/${running.jobID}/cancel`, {})
     const cancelled = await until(async () => {
       const detail = await rpc("get", { runId: running.id })
@@ -268,6 +270,10 @@ return { result, args }
     assert.equal(cancelled.status, "stopped")
     assert.equal(cancelled.calls.length, 5)
     assert.ok(cancelled.calls.every((call) => call.status === "interrupted"))
+
+    await rpc("remove", { runId: edited.id })
+    assert.ok(!(await rpc("list")).runs.some((run) => run.id === edited.id))
+    await assert.rejects(rpc("get", { runId: edited.id }), /rpc\.internal/)
   } catch (error) {
     throw new Error(`${error.message}\nOpenCode logs:\n${logs}\nModel requests: ${JSON.stringify(requests)}`, {
       cause: error,
