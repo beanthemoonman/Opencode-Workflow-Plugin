@@ -5,6 +5,8 @@ import { parse } from "acorn"
 
 const namePattern = /^[a-z][a-z0-9-]{0,62}$/
 const maximumBytes = 128 * 1024
+// Code Mode bindings that reach tools, files, the network, or nondeterminism. A lint for honest scripts, not a
+// sandbox: Code Mode itself rejects the Function constructor and has no globalThis or eval.
 const replayExcluded = new Set([
   "Bun",
   "Date",
@@ -16,9 +18,20 @@ const replayExcluded = new Set([
   "inputs",
   "llm",
   "path",
+  "require",
   "search",
   "tools",
 ])
+
+function bindings(pattern, names) {
+  if (pattern?.type === "Identifier") names.add(pattern.name)
+  else if (pattern?.type === "ObjectPattern")
+    for (const prop of pattern.properties) bindings(prop.value ?? prop.argument, names)
+  else if (pattern?.type === "ArrayPattern") for (const element of pattern.elements) bindings(element, names)
+  else if (pattern?.type === "AssignmentPattern") bindings(pattern.left, names)
+  else if (pattern?.type === "RestElement") bindings(pattern.argument, names)
+  return names
+}
 
 export function digest(text) {
   return createHash("sha256").update(text).digest("hex")
@@ -91,19 +104,31 @@ export function parseWorkflow(source) {
   }
   if (meta.replayable) {
     const nodes = program.body.slice(1)
+    // A top-level declaration shadows the Code Mode binding for the whole body.
+    // shortcut: nested declarations of excluded names are still rejected; use a scope analyser if real scripts need them.
+    const declared = new Set()
+    for (const node of nodes) {
+      if (node.type === "VariableDeclaration") for (const item of node.declarations) bindings(item.id, declared)
+      else bindings(node.id, declared)
+    }
     while (nodes.length) {
       const node = nodes.pop()
       if (
         node.type === "ImportExpression" ||
         node.type === "ThisExpression" ||
-        (node.type === "Identifier" && replayExcluded.has(node.name))
+        (node.type === "Identifier" &&
+          (node.name === "constructor" || (replayExcluded.has(node.name) && !declared.has(node.name))))
       ) {
         throw new Error(
           `Replayable workflows may only access external data through agent(): ${node.name ?? node.type}.`,
         )
       }
-      for (const child of Object.values(node).flat()) {
-        if (child && typeof child === "object" && typeof child.type === "string") nodes.push(child)
+      for (const [field, value] of Object.entries(node)) {
+        // Property names are not variable references; `constructor` stays rejected in every position.
+        if ((field === "key" || field === "property") && !node.computed && value.name !== "constructor") continue
+        for (const child of [value].flat()) {
+          if (child && typeof child === "object" && typeof child.type === "string") nodes.push(child)
+        }
       }
     }
   }
