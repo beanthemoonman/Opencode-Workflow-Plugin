@@ -26,6 +26,31 @@ test("rejects replayable scripts that reach Code Mode files or the Function cons
   assert.throws(() => parseWorkflow(`${header}await require("bun").write("out.txt", "x")`), /agent\(\): require/)
   assert.throws(() => parseWorkflow(`${header}return agent.constructor("return globalThis")()`), /agent\(\): constructor/)
   assert.throws(() => parseWorkflow(`${header}return [].constructor.constructor("return 1")()`), /agent\(\): constructor/)
+  assert.throws(
+    () => parseWorkflow(`${header}const constructor = 1\nreturn agent.constructor("return 1")()`),
+    /agent\(\): constructor/,
+  )
+})
+
+test("allows excluded names as property names and top-level bindings in replayable scripts", () => {
+  for (const body of [
+    "return args.path",
+    'await agent("x", { schema: { type: "object", properties: { path: { type: "string" } } } })',
+    "const search = args.query\nreturn search",
+    "const { path, tools: [first] = [] } = args\nreturn [path, first]",
+    "function fetch() {}\nreturn { search: fetch() }.search",
+  ]) {
+    assert.doesNotThrow(() => parseWorkflow(`${header}${body}`), body)
+  }
+  for (const [body, name] of [
+    ["return { path }", "path"],
+    ['return args[tools.read("x")]', "tools"],
+    ["return args.query.map(search)", "search"],
+    ["{ const tools = 1 }\nreturn tools.read()", "tools"],
+    ["function run(fetch) { return fetch }\nreturn fetch('https://example.com')", "fetch"],
+  ]) {
+    assert.throws(() => parseWorkflow(`${header}${body}`), new RegExp(`agent\\(\\): ${name}\\.`), body)
+  }
 })
 
 test("saves the exact revision and refuses traversal and overwrite", async () => {
