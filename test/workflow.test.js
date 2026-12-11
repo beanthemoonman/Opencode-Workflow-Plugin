@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { compileRun, helpers } from "../src/runtime.js"
 import { digest, parseWorkflow, workflowFiles } from "../src/source.js"
-import plugin, { checkVersion } from "../src/index.js"
+import plugin, { checkVersion, setup } from "../src/index.js"
 import tui from "../src/tui.js"
 
 const header = 'export const meta = { name: "demo", description: "Demo", replayable: true }\n'
@@ -103,4 +103,71 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   assert.deepEqual(decisions, [true, true, false])
   assert.deepEqual(invoked, ["B", "C"])
   await assert.rejects(api.agent("D"), /call limit/)
+})
+
+test("deletes a finished run's records, refuses an active run, and clears a deleted session", async () => {
+  const directory = tmpdir()
+  const prefix = `workflows/${digest(JSON.stringify(["project", directory, undefined]))}/`
+  const store = new Map()
+  const seed = (sessionID, runId, status) => {
+    store.set(`${prefix}${sessionID}/runs/${runId}`, { id: runId, sessionID, status })
+    store.set(`${prefix}${sessionID}/calls/${runId}/0000`, { prompt: "secret" })
+    store.set(`${prefix}${sessionID}/logs/${runId}/entry`, { message: "secret" })
+  }
+  seed("a", "done", "completed")
+  seed("a", "running", "running")
+  seed("b", "other", "completed")
+  const handlers = {}
+  const deleted = Promise.withResolvers()
+  const handled = Promise.withResolvers()
+  const noop = async () => {}
+  const cleanup = await setup({
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "project", directory }, directory },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      remove: async (key) => void store.delete(key),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: {
+      register: async (_, methods) => {
+        Object.assign(handlers, methods)
+        return { events: { emit: noop } }
+      },
+    },
+    session: { context: async () => [] },
+    tool: { transform: noop, hook: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+    event: {
+      subscribe: async function* () {
+        yield { type: "server.connected" }
+        yield await deleted.promise
+        handled.resolve()
+      },
+    },
+  })
+  const keys = () => [...store.keys()].map((key) => key.slice(prefix.length))
+
+  await handlers.remove({ sessionID: "a", runId: "done" })
+  assert.deepEqual(keys(), [
+    "a/runs/running",
+    "a/calls/running/0000",
+    "a/logs/running/entry",
+    "b/runs/other",
+    "b/calls/other/0000",
+    "b/logs/other/entry",
+  ])
+  await assert.rejects(handlers.remove({ sessionID: "a", runId: "running" }), /Stop the workflow run/)
+  assert.equal(keys().length, 6)
+
+  deleted.resolve({ type: "session.deleted", data: { sessionID: "a" } })
+  await handled.promise
+  assert.deepEqual(keys(), ["b/runs/other", "b/calls/other/0000", "b/logs/other/entry"])
+  cleanup()
 })
