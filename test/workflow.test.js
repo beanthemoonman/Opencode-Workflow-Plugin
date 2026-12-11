@@ -21,6 +21,13 @@ test("imports both plugin entry points and only accepts literal metadata and rep
   assert.throws(() => parseWorkflow(`${header}return import('node:fs')`), /external data/)
 })
 
+test("rejects replayable scripts that reach Code Mode files or the Function constructor", () => {
+  // Code Mode's require("bun") exposes file and write; OpenCode 2.5.1 ran this replayable script and wrote the file.
+  assert.throws(() => parseWorkflow(`${header}await require("bun").write("out.txt", "x")`), /agent\(\): require/)
+  assert.throws(() => parseWorkflow(`${header}return agent.constructor("return globalThis")()`), /agent\(\): constructor/)
+  assert.throws(() => parseWorkflow(`${header}return [].constructor.constructor("return 1")()`), /agent\(\): constructor/)
+})
+
 test("saves the exact revision and refuses traversal and overwrite", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "workflow-files-"))
   try {

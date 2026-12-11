@@ -5,17 +5,21 @@ import { parse } from "acorn"
 
 const namePattern = /^[a-z][a-z0-9-]{0,62}$/
 const maximumBytes = 128 * 1024
+// Code Mode bindings that reach tools, files, the network, or nondeterminism. A lint for honest scripts, not a
+// sandbox: Code Mode itself rejects the Function constructor and has no globalThis or eval.
 const replayExcluded = new Set([
   "Bun",
   "Date",
   "Function",
   "Math",
+  "constructor",
   "eval",
   "fetch",
   "globalThis",
   "inputs",
   "llm",
   "path",
+  "require",
   "search",
   "tools",
 ])
