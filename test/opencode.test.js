@@ -243,7 +243,7 @@ return { result, args }
     next = {
       script: source.replace(
         'const result = await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })',
-        'const result = await parallel(Array.from({ length: 5 }, () => () => agent("SCRIPT_CHILD", { label: "A" })))',
+        'const result = await parallel(Array.from({ length: 9 }, () => () => agent("SCRIPT_CHILD", { label: "A" })))',
       ),
       background: true,
     }
@@ -256,19 +256,19 @@ return { result, args }
     ])
     const running = await until(async () =>
       (await rpc("list", { activeOnly: true })).runs.find(
-        (run) => run.status === "running" && run.jobID && run.progress.running === 4 && run.progress.queued === 1,
+        (run) => run.status === "running" && run.jobID && run.progress.running === 8 && run.progress.queued === 1,
       ),
     )
-    assert.deepEqual(running.progress, { total: 5, completed: 0, running: 4, queued: 1, phase: "Workflow" })
+    assert.deepEqual(running.progress, { total: 9, completed: 0, running: 8, queued: 1, phase: "Workflow" })
     await assert.rejects(rpc("remove", { runId: running.id }), /rpc\.internal/)
-    assert.equal((await rpc("get", { runId: running.id })).calls.length, 5)
+    assert.equal((await rpc("get", { runId: running.id })).calls.length, 9)
     await api(`/api/experimental/job/${running.jobID}/cancel`, {})
     const cancelled = await until(async () => {
       const detail = await rpc("get", { runId: running.id })
       return detail.status !== "running" && detail
     })
     assert.equal(cancelled.status, "stopped")
-    assert.equal(cancelled.calls.length, 5)
+    assert.equal(cancelled.calls.length, 9)
     assert.ok(cancelled.calls.every((call) => call.status === "interrupted"))
 
     await rpc("remove", { runId: edited.id })
