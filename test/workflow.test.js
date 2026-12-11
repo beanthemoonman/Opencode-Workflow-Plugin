@@ -162,9 +162,11 @@ test("deletes a finished run's records, refuses an active run, and clears a dele
     store.set(`${prefix}${sessionID}/logs/${runId}/entry`, { message: "secret" })
   }
   seed("a", "done", "completed")
-  seed("a", "running", "running")
+  // Stored as running but not started by this process, as after a crash (#7): reported stopped, so deletable.
+  seed("a", "orphan", "running")
   seed("b", "other", "completed")
   const handlers = {}
+  const hooks = {}
   const deleted = Promise.withResolvers()
   const handled = Promise.withResolvers()
   const noop = async () => {}
@@ -186,8 +188,9 @@ test("deletes a finished run's records, refuses an active run, and clears a dele
         return { events: { emit: noop } }
       },
     },
-    session: { context: async () => [] },
-    tool: { transform: noop, hook: noop },
+    session: { context: async () => [], get: async () => ({ model: "m", permissions: [] }) },
+    tool: { transform: noop, hook: async (name, fn) => void (hooks[name] = fn) },
+    permission: { assert: noop },
     agent: { transform: noop },
     skill: { transform: noop },
     command: { transform: noop },
@@ -200,21 +203,83 @@ test("deletes a finished run's records, refuses an active run, and clears a dele
     },
   })
   const keys = () => [...store.keys()].map((key) => key.slice(prefix.length))
+  // A run launched by this process is live, so it is genuinely active.
+  await hooks["execute.before"]({
+    tool: "workflow_run",
+    info: {},
+    agent: "build",
+    sessionID: "a",
+    messageID: "m1",
+    id: "c1",
+    input: { script: `${header}return args` },
+  })
+  const running = [...store.values()].find((run) => run.sessionID === "a" && run.token).id
+  store.set(`${prefix}a/calls/${running}/0000`, { prompt: "secret" })
 
   await handlers.remove({ sessionID: "a", runId: "done" })
-  assert.deepEqual(keys(), [
-    "a/runs/running",
-    "a/calls/running/0000",
-    "a/logs/running/entry",
-    "b/runs/other",
+  await handlers.remove({ sessionID: "a", runId: "orphan" })
+  assert.deepEqual(keys().sort(), [
+    "a/calls/" + running + "/0000",
+    "a/runs/" + running,
     "b/calls/other/0000",
     "b/logs/other/entry",
+    "b/runs/other",
   ])
-  await assert.rejects(handlers.remove({ sessionID: "a", runId: "running" }), /Stop the workflow run/)
-  assert.equal(keys().length, 6)
+  await assert.rejects(handlers.remove({ sessionID: "a", runId: running }), /Stop the workflow run/)
+  assert.equal(keys().length, 5)
 
   deleted.resolve({ type: "session.deleted", data: { sessionID: "a" } })
   await handled.promise
   assert.deepEqual(keys(), ["b/runs/other", "b/calls/other/0000", "b/logs/other/entry"])
   cleanup()
+})
+
+test("a run left active by an earlier process does not block new launches, but a live run does", async () => {
+  const store = new Map()
+  const hooks = {}
+  let handlers
+  const noop = async () => {}
+  const ctx = {
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "p", directory: tmpdir() }, directory: tmpdir() },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: {
+      register: async (_, methods) => {
+        handlers = methods
+        return { events: { emit: noop } }
+      },
+    },
+    session: { context: async () => [], get: async () => ({ model: "m", permissions: [] }) },
+    tool: { transform: noop, hook: async (name, fn) => void (hooks[name] = fn) },
+    permission: { assert: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+  }
+  await plugin.setup(ctx)
+  const launch = (id) =>
+    hooks["execute.before"]({
+      tool: "workflow_run",
+      info: {},
+      agent: "build",
+      sessionID: "s",
+      messageID: `m${id}`,
+      id: `c${id}`,
+      input: { script: `${header}return args` },
+    })
+  await launch(1)
+  const [key, first] = [...store].find(([, run]) => run.status === "running")
+  // Simulate a crash: the stored run is still active but no live process owns it.
+  store.delete(key)
+  store.set(key.replace(first.id, "00000000-0000-0000-0000-000000000000"), { ...first, id: "00000000-0000-0000-0000-000000000000" })
+  assert.deepEqual((await handlers.list({ sessionID: "s", activeOnly: true })).runs, [])
+  await launch(2)
+  await assert.rejects(launch(3), /Stop or finish the active workflow/)
 })

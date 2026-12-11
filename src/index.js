@@ -40,6 +40,8 @@ const checkpointInput = object(
   ["runId", "token", "action"],
 )
 const launching = new Set()
+// Runs this process made active. Its permission prompt or Code Mode call cannot outlive the process.
+const live = new Set()
 const active = (run) => run.status === "awaiting approval" || run.status === "running"
 
 const canonical = (value) => {
@@ -144,6 +146,9 @@ export async function setup(ctx) {
       return { ...run, status: "failed", finishedAt: part.time.completed ?? part.time.created }
     if (!active(run) && !run.finishedAt && !jobID && part?.time.completed)
       return { ...run, finishedAt: part.time.completed }
+    // A crash or restart can leave a run active with no tool part or job notice to settle it.
+    if (active(run) && !live.has(runKey(run.sessionID, run.id)))
+      return { ...run, ...(jobID ? { jobID } : {}), status: "stopped", finishedAt: run.finishedAt ?? Date.now() }
     if (jobID) return { ...run, jobID }
     return run
   }
@@ -200,7 +205,9 @@ export async function setup(ctx) {
   })
   const updated = (run) => rpc.events.emit("updated", { sessionID: run.sessionID, runId: run.id })
   const put = async (run) => {
-    await ctx.storage.set(runKey(run.sessionID, run.id), run)
+    const key = runKey(run.sessionID, run.id)
+    active(run) ? live.add(key) : live.delete(key)
+    await ctx.storage.set(key, run)
     await updated(run)
   }
 
