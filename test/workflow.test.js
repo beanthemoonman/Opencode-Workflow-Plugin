@@ -104,3 +104,53 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   assert.deepEqual(invoked, ["B", "C"])
   await assert.rejects(api.agent("D"), /call limit/)
 })
+
+test("a run left active by an earlier process does not block new launches, but a live run does", async () => {
+  const store = new Map()
+  const hooks = {}
+  let handlers
+  const noop = async () => {}
+  const ctx = {
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "p", directory: tmpdir() }, directory: tmpdir() },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: {
+      register: async (_, methods) => {
+        handlers = methods
+        return { events: { emit: noop } }
+      },
+    },
+    session: { context: async () => [], get: async () => ({ model: "m", permissions: [] }) },
+    tool: { transform: noop, hook: async (name, fn) => void (hooks[name] = fn) },
+    permission: { assert: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+  }
+  await plugin.setup(ctx)
+  const launch = (id) =>
+    hooks["execute.before"]({
+      tool: "workflow_run",
+      info: {},
+      agent: "build",
+      sessionID: "s",
+      messageID: `m${id}`,
+      id: `c${id}`,
+      input: { script: `${header}return args` },
+    })
+  await launch(1)
+  const [key, first] = [...store].find(([, run]) => run.status === "running")
+  // Simulate a crash: the stored run is still active but no live process owns it.
+  store.delete(key)
+  store.set(key.replace(first.id, "00000000-0000-0000-0000-000000000000"), { ...first, id: "00000000-0000-0000-0000-000000000000" })
+  assert.deepEqual((await handlers.list({ sessionID: "s", activeOnly: true })).runs, [])
+  await launch(2)
+  await assert.rejects(launch(3), /Stop or finish the active workflow/)
+})
