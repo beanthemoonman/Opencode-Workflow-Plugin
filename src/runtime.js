@@ -107,6 +107,11 @@ export function helpers(nativeAgent, checkpoint, config) {
 
 export const marker = /^\/\/ workflow-run ([a-f0-9-]{36})\r?\n/
 
+// OpenCode defines `agent` in Code Mode only when experimental.codemode_agents is on; the server plugin cannot read flags.
+const agentGuard = `if (typeof agent !== "function") throw new Error(${JSON.stringify(
+  "Workflows need OpenCode's experimental.codemode_agents flag. Set it to true in opencode.jsonc and restart OpenCode.",
+)})`
+
 export function compileRun(workflow, run, config) {
   const settings = JSON.stringify({
     ...config,
@@ -115,5 +120,5 @@ export function compileRun(workflow, run, config) {
   })
   const args = run.args === undefined ? "undefined" : `JSON.parse(${JSON.stringify(JSON.stringify(run.args))})`
   const adapter = `(${helpers.toString()})(agent, (event) => tools.workflow_checkpoint({ ...event, runId: ${JSON.stringify(run.id)}, token: ${JSON.stringify(run.token)} }), ${settings})`
-  return `// workflow-run ${run.id}\nreturn await (async (workflow, args) => {\nconst result = await (async ({ agent, parallel, pipeline, phase, log }) => {\n${workflow.body}\n})(workflow)\nawait workflow.finish()\nreturn result\n})(${adapter}, ${args})`
+  return `// workflow-run ${run.id}\n${agentGuard}\nreturn await (async (workflow, args) => {\nconst result = await (async ({ agent, parallel, pipeline, phase, log }) => {\n${workflow.body}\n})(workflow)\nawait workflow.finish()\nreturn result\n})(${adapter}, ${args})`
 }

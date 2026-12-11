@@ -1,6 +1,11 @@
 name: Tests
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    # Catch breakage from new OpenCode releases between pushes.
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -9,6 +14,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        opencode: ['2.4.6', '2.5.1', 'latest']
+    # The latest leg is an early warning; the minimum (2.4.6) and pinned (2.5.1) versions gate merges.
+    continue-on-error: ${{ matrix.opencode == 'latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -19,7 +30,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Install OpenCode for integration tests
-        run: npm install --global @opencode/cli@2.5.1
+        run: npm install --global @opencode/cli@${{ matrix.opencode }}
       - name: Run unit and integration tests
         run: |
           export WORKFLOW_TEST_OPENCODE="$(command -v opencode)"

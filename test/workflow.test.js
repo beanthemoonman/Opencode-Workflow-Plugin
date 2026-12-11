@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { compileRun, helpers } from "../src/runtime.js"
 import { digest, parseWorkflow, workflowFiles } from "../src/source.js"
-import plugin from "../src/index.js"
+import plugin, { checkVersion } from "../src/index.js"
 import tui from "../src/tui.js"
 
 const header = 'export const meta = { name: "demo", description: "Demo", replayable: true }\n'
@@ -42,6 +42,21 @@ test("injects JSON arguments as data and preserves the exact source body", async
   const code = compileRun(workflow, { id: "test", token: "token", args }, { concurrency: 1, maximumCalls: 2 })
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
   assert.deepEqual(await new AsyncFunction("agent", "tools", code)(() => assert.fail("unexpected call"), {}), args)
+})
+
+test("names the missing codemode_agents flag instead of failing at the first agent call", async () => {
+  const code = compileRun(parseWorkflow(`${header}return args`), { id: "test", token: "token" }, { concurrency: 1, maximumCalls: 2 })
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  await assert.rejects(new AsyncFunction("agent", "tools", code)(undefined, {}), /codemode_agents/)
+})
+
+test("rejects unsupported OpenCode versions and skips non-release builds", (t) => {
+  const warn = t.mock.method(console, "warn", () => {})
+  for (const version of ["2.4.6", "2.5.1", "2.5.9", "", "0.0.0", "2.6.0-dev"]) checkVersion(version)
+  assert.equal(warn.mock.callCount(), 0)
+  checkVersion("2.6.0")
+  assert.equal(warn.mock.callCount(), 1)
+  for (const version of ["2.4.5", "2.3.9", "3.0.0", "1.9.9"]) assert.throws(() => checkVersion(version), /2\.4\.6 through 2\.x/)
 })
 
 test("pipelines stream stages independently and retain failure slots", async () => {
