@@ -282,6 +282,7 @@ function Inspector(props) {
   const selected = () => (runID() ? run() : currentRow()?.run)
   const replayable = () => selected()?.meta.replayable && !active(selected())
   const stoppable = () => active(selected()) && selected()?.jobID
+  const deletable = () => selected() && !active(selected())
   const commands = () => [
     { bind: "up", run: () => move(-1) },
     { bind: "down", run: () => move(1) },
@@ -317,6 +318,23 @@ function Inspector(props) {
         action(async () => {
           await ctx.client.experimental.job.cancel({ id: selected().jobID })
           refresh()
+        }),
+    },
+    {
+      bind: "d",
+      enabled: Boolean(deletable()) && !busy(),
+      run: () =>
+        action(async () => {
+          const target = selected()
+          const confirmed = await ctx.ui.dialog.confirm({
+            title: "Delete workflow run",
+            message: `Delete ${target.meta.name} with its stored prompts, results, and logs? This can't be undone.`,
+            label: { confirm: "Delete" },
+          })
+          if (!confirmed) return
+          await rpc.remove(input(target.id), options)
+          if (runID()) showRun(undefined)
+          void list.refetch()
         }),
     },
     { bind: "v", enabled: Boolean(run()), run: () => setDetail("source") },
@@ -556,6 +574,7 @@ function Inspector(props) {
           selected() && "s save",
           replayable() && "r replay",
           stoppable() && "x stop",
+          deletable() && "d delete",
           run() && "v source · l log",
           runID() ? "Esc back" : "Esc close",
         ]
