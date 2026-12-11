@@ -56,7 +56,7 @@ const canonical = (value) => {
 }
 
 function bounds(options) {
-  const concurrency = options.concurrency ?? 4
+  const concurrency = options.concurrency ?? 8
   const maximumCalls = options.maximumCalls ?? 100
   if (
     !Number.isInteger(concurrency) ||
