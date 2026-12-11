@@ -100,17 +100,28 @@ export async function setup(ctx) {
     if (!run) throw new Error(`Workflow run ${runId} was not found in this session.`)
     return run
   }
-  async function scan(prefix) {
+  async function scan(prefix, field = "value") {
     const entries = []
     let after
     do {
       const page = await ctx.storage.scan({ prefix, after, limit: 100 })
-      entries.push(...page.entries.map((entry) => entry.value))
+      entries.push(...page.entries.map((entry) => entry[field]))
       after = page.next
     } while (after)
     return entries
   }
   const runs = (sessionID) => scan(runKey(sessionID, ""))
+  // Keys are collected before removal so deletes never shift a scan cursor.
+  const removeAll = async (keys) => Promise.all(keys.map((key) => ctx.storage.remove(key)))
+  async function removeRun(run) {
+    const [calls, logs] = await Promise.all([
+      scan(callPrefix(run), "key"),
+      scan(`${prefix}${run.sessionID}/logs/${run.id}/`, "key"),
+    ])
+    await removeAll([...calls, ...logs])
+    // The run record goes last so a partial failure leaves the run listed and deletable again.
+    await ctx.storage.remove(runKey(run.sessionID, run.id))
+  }
 
   // The transcript is authoritative after a stop, a background receipt, or a server restart.
   function reconcile(run, messages) {
@@ -183,6 +194,13 @@ export async function setup(ctx) {
     save: async ({ sessionID, runId }) => {
       const run = await getRun(sessionID, runId)
       return { path: await files.save(parseWorkflow(run.source)) }
+    },
+    remove: async ({ sessionID, runId }) => {
+      const [run, messages] = await Promise.all([getRun(sessionID, runId), ctx.session.context({ sessionID })])
+      if (active(reconcile(run, messages))) throw new Error("Stop the workflow run before deleting it.")
+      await removeRun(run)
+      await updated(run)
+      return {}
     },
   })
   const updated = (run) => rpc.events.emit("updated", { sessionID: run.sessionID, runId: run.id })
@@ -452,6 +470,21 @@ export async function setup(ctx) {
       },
     }),
   )
+
+  const subscription = new AbortController()
+  void (async () => {
+    for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: subscription.signal })) {
+      if (event.type !== "session.deleted") continue
+      try {
+        await removeAll(await scan(`${prefix}${event.data.sessionID}/`, "key"))
+      } catch (error) {
+        console.error(`opencode-workflow: could not delete workflow data for session ${event.data.sessionID}`, error)
+      }
+    }
+  })().catch((error) => {
+    if (!subscription.signal.aborted) console.error("opencode-workflow: stopped watching for deleted sessions", error)
+  })
+  return () => subscription.abort()
 }
 
 export default Plugin.define({ id, setup })

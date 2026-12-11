@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { compileRun, helpers } from "../src/runtime.js"
 import { digest, parseWorkflow, workflowFiles } from "../src/source.js"
-import plugin, { checkVersion } from "../src/index.js"
+import plugin, { checkVersion, setup } from "../src/index.js"
 import tui from "../src/tui.js"
 
 const header = 'export const meta = { name: "demo", description: "Demo", replayable: true }\n'
@@ -19,6 +19,38 @@ test("imports both plugin entry points and only accepts literal metadata and rep
   assert.throws(() => parseWorkflow(header.replace('"Demo"', "call()")), /literals/)
   assert.throws(() => parseWorkflow(`${header}return globalThis.fetch('https://example.com')`), /external data/)
   assert.throws(() => parseWorkflow(`${header}return import('node:fs')`), /external data/)
+})
+
+test("rejects replayable scripts that reach Code Mode files or the Function constructor", () => {
+  // Code Mode's require("bun") exposes file and write; OpenCode 2.5.1 ran this replayable script and wrote the file.
+  assert.throws(() => parseWorkflow(`${header}await require("bun").write("out.txt", "x")`), /agent\(\): require/)
+  assert.throws(() => parseWorkflow(`${header}return agent.constructor("return globalThis")()`), /agent\(\): constructor/)
+  assert.throws(() => parseWorkflow(`${header}return [].constructor.constructor("return 1")()`), /agent\(\): constructor/)
+  assert.throws(
+    () => parseWorkflow(`${header}const constructor = 1\nreturn agent.constructor("return 1")()`),
+    /agent\(\): constructor/,
+  )
+})
+
+test("allows excluded names as property names and top-level bindings in replayable scripts", () => {
+  for (const body of [
+    "return args.path",
+    'await agent("x", { schema: { type: "object", properties: { path: { type: "string" } } } })',
+    "const search = args.query\nreturn search",
+    "const { path, tools: [first] = [] } = args\nreturn [path, first]",
+    "function fetch() {}\nreturn { search: fetch() }.search",
+  ]) {
+    assert.doesNotThrow(() => parseWorkflow(`${header}${body}`), body)
+  }
+  for (const [body, name] of [
+    ["return { path }", "path"],
+    ['return args[tools.read("x")]', "tools"],
+    ["return args.query.map(search)", "search"],
+    ["{ const tools = 1 }\nreturn tools.read()", "tools"],
+    ["function run(fetch) { return fetch }\nreturn fetch('https://example.com')", "fetch"],
+  ]) {
+    assert.throws(() => parseWorkflow(`${header}${body}`), new RegExp(`agent\\(\\): ${name}\\.`), body)
+  }
 })
 
 test("saves the exact revision and refuses traversal and overwrite", async () => {
@@ -103,6 +135,88 @@ test("reuses the successful prefix and serializes replay lookups with parallel a
   assert.deepEqual(decisions, [true, true, false])
   assert.deepEqual(invoked, ["B", "C"])
   await assert.rejects(api.agent("D"), /call limit/)
+})
+
+test("deletes a finished run's records, refuses an active run, and clears a deleted session", async () => {
+  const directory = tmpdir()
+  const prefix = `workflows/${digest(JSON.stringify(["project", directory, undefined]))}/`
+  const store = new Map()
+  const seed = (sessionID, runId, status) => {
+    store.set(`${prefix}${sessionID}/runs/${runId}`, { id: runId, sessionID, status })
+    store.set(`${prefix}${sessionID}/calls/${runId}/0000`, { prompt: "secret" })
+    store.set(`${prefix}${sessionID}/logs/${runId}/entry`, { message: "secret" })
+  }
+  seed("a", "done", "completed")
+  // Stored as running but not started by this process, as after a crash (#7): reported stopped, so deletable.
+  seed("a", "orphan", "running")
+  seed("b", "other", "completed")
+  const handlers = {}
+  const hooks = {}
+  const deleted = Promise.withResolvers()
+  const handled = Promise.withResolvers()
+  const noop = async () => {}
+  const cleanup = await setup({
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "project", directory }, directory },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      remove: async (key) => void store.delete(key),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: {
+      register: async (_, methods) => {
+        Object.assign(handlers, methods)
+        return { events: { emit: noop } }
+      },
+    },
+    session: { context: async () => [], get: async () => ({ model: "m", permissions: [] }) },
+    tool: { transform: noop, hook: async (name, fn) => void (hooks[name] = fn) },
+    permission: { assert: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+    event: {
+      subscribe: async function* () {
+        yield { type: "server.connected" }
+        yield await deleted.promise
+        handled.resolve()
+      },
+    },
+  })
+  const keys = () => [...store.keys()].map((key) => key.slice(prefix.length))
+  // A run launched by this process is live, so it is genuinely active.
+  await hooks["execute.before"]({
+    tool: "workflow_run",
+    info: {},
+    agent: "build",
+    sessionID: "a",
+    messageID: "m1",
+    id: "c1",
+    input: { script: `${header}return args` },
+  })
+  const running = [...store.values()].find((run) => run.sessionID === "a" && run.token).id
+  store.set(`${prefix}a/calls/${running}/0000`, { prompt: "secret" })
+
+  await handlers.remove({ sessionID: "a", runId: "done" })
+  await handlers.remove({ sessionID: "a", runId: "orphan" })
+  assert.deepEqual(keys().sort(), [
+    "a/calls/" + running + "/0000",
+    "a/runs/" + running,
+    "b/calls/other/0000",
+    "b/logs/other/entry",
+    "b/runs/other",
+  ])
+  await assert.rejects(handlers.remove({ sessionID: "a", runId: running }), /Stop the workflow run/)
+  assert.equal(keys().length, 5)
+
+  deleted.resolve({ type: "session.deleted", data: { sessionID: "a" } })
+  await handled.promise
+  assert.deepEqual(keys(), ["b/runs/other", "b/calls/other/0000", "b/logs/other/entry"])
+  cleanup()
 })
 
 test("a run left active by an earlier process does not block new launches, but a live run does", async () => {
