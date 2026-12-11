@@ -1,14 +1,20 @@
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show } from "solid-js"
+import {
+  active,
+  childSearch,
+  elapsed,
+  findChild,
+  groupPhases,
+  logText,
+  progress,
+  replayable as canReplay,
+  step,
+  stoppable as canStop,
+  visible as windowRows,
+} from "./inspector-state.js"
 import { Workflow } from "./rpc.js"
 
-const active = (run) => run?.status === "running" || run?.status === "awaiting approval"
-const elapsed = (start, end) => {
-  const seconds = Math.max(0, Math.floor((end - start) / 1000))
-  const minutes = Math.floor(seconds / 60)
-  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`
-}
-const progress = (done, total) => `${done}/${total} agents completed`
 const compact = new Intl.NumberFormat(undefined, { notation: "compact" })
 const asText = (value) => (typeof value === "string" ? value : JSON.stringify(value, null, 2))
 const summarize = (model) => (typeof model === "string" ? model : (model?.id ?? model?.modelID))
@@ -151,14 +157,7 @@ function Inspector(props) {
     ...(listed.latest?.workflows ?? []).map((name) => ({ key: `saved:${name}`, name })),
   ])
   const currentRow = () => rows().find((row) => row.key === selectedRun()) ?? rows()[0]
-  const phases = createMemo(() => {
-    const groups = new Map((run()?.meta.phases ?? []).map((phase) => [phase.title, { ...phase, calls: [] }]))
-    for (const call of run()?.calls ?? []) {
-      if (!groups.has(call.phase)) groups.set(call.phase, { title: call.phase, calls: [] })
-      groups.get(call.phase).calls.push(call)
-    }
-    return [...groups.values()]
-  })
+  const phases = createMemo(() => groupPhases(run()))
   const phase = () => phases().find((entry) => entry.title === phaseID()) ?? phases()[0]
   const calls = () => phase()?.calls ?? []
   const call = () => calls().find((entry) => entry.index === agentID()) ?? calls()[0]
@@ -167,9 +166,9 @@ function Inspector(props) {
     async (title) => {
       const children = await ctx.client.session.list({
         parentID: sessionID,
-        search: title.slice(title.lastIndexOf("[") + 1, -1),
+        search: childSearch(title),
       })
-      const child = children.data.find((entry) => entry.title === title)
+      const child = findChild(children.data, title)
       if (!child) return { title }
       const messages = await ctx.client.session.context({ sessionID: child.id })
       const steps = messages.filter((message) => message.type === "assistant")
@@ -260,15 +259,14 @@ function Inspector(props) {
     ctx.ui.dialog.clear()
   }
   const move = (offset) => {
-    const step = (items, current) => items[Math.max(0, Math.min(items.length - 1, items.indexOf(current) + offset))]
     if (detail() && detail() !== "agent") return void scroll?.scrollBy(offset)
-    if (!runID()) return void setSelectedRun(step(rows(), currentRow())?.key)
+    if (!runID()) return void setSelectedRun(step(rows(), currentRow(), offset)?.key)
     if (pane() === "phases") {
-      const next = step(phases(), phase())
+      const next = step(phases(), phase(), offset)
       if (next !== undefined && next !== phase()) choosePhase(next)
       return
     }
-    const next = step(calls(), call())
+    const next = step(calls(), call(), offset)
     if (next === undefined) return
     setAgentID(next.index)
     scroll?.scrollTo(0)
@@ -280,8 +278,8 @@ function Inspector(props) {
     if (call()) openAgent(call())
   }
   const selected = () => (runID() ? run() : currentRow()?.run)
-  const replayable = () => selected()?.meta.replayable && !active(selected())
-  const stoppable = () => active(selected()) && selected()?.jobID
+  const replayable = () => canReplay(selected())
+  const stoppable = () => canStop(selected())
   const commands = () => [
     { bind: "up", run: () => move(-1) },
     { bind: "down", run: () => move(1) },
@@ -332,12 +330,7 @@ function Inspector(props) {
       : undefined
   const detailText = () => {
     if (detail() === "source") return run()?.source
-    if (detail() === "log")
-      return (
-        [...(run()?.logs ?? []).map((item) => `${item.phase}: ${item.message}`), run()?.error]
-          .filter(Boolean)
-          .join("\n") || "No log entries yet."
-      )
+    if (detail() === "log") return logText(run())
     return undefined
   }
   const Row = (props) => (
@@ -366,10 +359,7 @@ function Inspector(props) {
       </Show>
     </box>
   )
-  const visible = (items, selected, limit = height()) => {
-    const start = Math.max(0, items.indexOf(selected) - limit + 1)
-    return items.slice(start, start + limit)
-  }
+  const visible = (items, selected) => windowRows(items, selected, height())
   const phaseRows = () => (
     <For each={visible(phases(), phase())}>
       {(entry) => (
