@@ -2,6 +2,8 @@
 
 Author a JavaScript script for a multi-agent task, run it in OpenCode’s native Code Mode, and save useful scripts for reuse. Read-only workflows can replay the completed prefix of a previous run, including after you edit the script.
 
+![The /workflows dialog for a running workflow, showing each phase's progress and the status and duration of every agent in the Gather phase](docs/images/workflows-dialog.png)
+
 ## Install locally
 
 Use OpenCode **2.4.6 through 2.5.x** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
