@@ -1,6 +1,7 @@
 // Pure inspector logic, kept free of Solid and JSX so node:test can import it.
 
-export const active = (run) => run?.status === "running" || run?.status === "awaiting approval"
+export const active = (run) =>
+  run?.status === "running" || run?.status === "paused" || run?.status === "awaiting approval"
 
 export const elapsed = (start, end) => {
   const seconds = Math.max(0, Math.floor((end - start) / 1000))
@@ -30,6 +31,7 @@ export const visible = (items, selected, limit) => {
 
 export const replayable = (run) => run?.meta.replayable && !active(run)
 export const stoppable = (run) => active(run) && run?.jobID
+export const pausable = (run) => run?.status === "running" || run?.status === "paused"
 export const deletable = (run) => Boolean(run) && !active(run)
 
 // Child titles end in "[runId:index]"; search on that suffix, then match the full title.
