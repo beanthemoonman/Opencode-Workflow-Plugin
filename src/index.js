@@ -539,7 +539,12 @@ export async function setup(ctx) {
   // execute.after does not run for a cancelled or interrupted execute, and OpenCode writes that result itself.
   // A system note on later requests is what the model sees. Only the stop RPC stores "stopped".
   await ctx.session.hook("context", async (request) => {
-    const latest = (await runs(request.sessionID)).sort((a, b) => b.startedAt - a.startedAt)[0]
+    // The note is advisory; a storage error here must not fail every model request in the session.
+    const items = await runs(request.sessionID).catch((error) => {
+      console.error(`opencode-workflow: could not read workflow runs for session ${request.sessionID}`, error)
+      return []
+    })
+    const latest = items.sort((a, b) => b.startedAt - a.startedAt)[0]
     if (latest?.status === "stopped")
       request.system.push({
         type: "text",
