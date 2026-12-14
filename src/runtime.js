@@ -33,7 +33,7 @@ export function helpers(nativeAgent, checkpoint, config) {
     // Serialize cache decisions in start order even when later agents complete first.
     const lookup = lookups.then(async () => {
       const result = await checkpoint({ action: "start", ...input, replay, queued: true })
-      if (!result.hit) replay = false
+      if (!result.hit && !config.continueReplay) replay = false
       return result
     })
     lookups = lookup.catch(() => {
@@ -123,6 +123,7 @@ export function compileRun(workflow, run, config) {
     ...config,
     readOnly: workflow.meta.replayable === true,
     resume: Boolean(run.resumeFromRunId),
+    continueReplay: run.continueReplay === true,
   })
   const args = run.args === undefined ? "undefined" : `JSON.parse(${JSON.stringify(JSON.stringify(run.args))})`
   const adapter = `(${helpers.toString()})(agent, (event) => tools.workflow_checkpoint({ ...event, runId: ${JSON.stringify(run.id)}, token: ${JSON.stringify(run.token)} }), ${settings})`
