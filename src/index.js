@@ -512,22 +512,27 @@ export async function setup(ctx) {
     const runId =
       event.tool === "execute" && typeof event.input?.code === "string" && marker.exec(event.input.code)?.[1]
     if (!runId) return
-    replays.delete(runId)
-    release(runId)
-    const run = await ctx.storage.get(runKey(event.sessionID, runId))
-    if (!run || run.callID !== event.id || !active(run)) return
-    const error =
-      event.status === "error"
-        ? event.error.message
-        : event.result.output?.error
-          ? event.result.output.output
-          : undefined
-    await put({
-      ...run,
-      finishedAt: Date.now(),
-      status: error === undefined ? "completed" : "failed",
-      ...(error === undefined ? {} : { error }),
+    // Serialized with pause, resume, and stop so a pause cannot overwrite the finished status.
+    const run = await exclusive(runId, async () => {
+      replays.delete(runId)
+      release(runId)
+      const run = await ctx.storage.get(runKey(event.sessionID, runId))
+      if (!run || run.callID !== event.id || !active(run)) return
+      const error =
+        event.status === "error"
+          ? event.error.message
+          : event.result.output?.error
+            ? event.result.output.output
+            : undefined
+      await put({
+        ...run,
+        finishedAt: Date.now(),
+        status: error === undefined ? "completed" : "failed",
+        ...(error === undefined ? {} : { error }),
+      })
+      return run
     })
+    if (!run) return
     if (event.status === "completed") {
       event.result = {
         ...event.result,
@@ -539,17 +544,25 @@ export async function setup(ctx) {
   // execute.after does not run for a cancelled or interrupted execute, and OpenCode writes that result itself.
   // A system note on later requests is what the model sees. Only the stop RPC stores "stopped".
   await ctx.session.hook("context", async (request) => {
-    // The note is advisory; a storage error here must not fail every model request in the session.
-    const items = await runs(request.sessionID).catch((error) => {
-      console.error(`opencode-workflow: could not read workflow runs for session ${request.sessionID}`, error)
-      return []
-    })
-    const latest = items.sort((a, b) => b.startedAt - a.startedAt)[0]
-    if (latest?.status === "stopped")
+    // The note is advisory; a read error here must not fail every model request in the session.
+    try {
+      const items = await runs(request.sessionID)
+      const latest = items.sort((a, b) => b.startedAt - a.startedAt)[0]
+      if (latest?.status !== "stopped") return
+      const messages = await ctx.session.context({ sessionID: request.sessionID })
+      // A cancel that failed after the stop was recorded leaves a run the transcript shows as finished.
+      if (reconcile(latest, messages).status !== "stopped") return
+      // The note covers the first turn after the stop; later turns are ordinary follow-ups.
+      const reply = messages.find((message) => message.type === "assistant" && message.time.created > latest.finishedAt)
+      if (reply && messages.some((message) => message.type === "user" && message.time.created > reply.time.created))
+        return
       request.system.push({
         type: "text",
         text: `The user stopped workflow run ${latest.id}. Do not relaunch it unless the user asks.`,
       })
+    } catch (error) {
+      console.error(`opencode-workflow: could not check stopped workflow runs for session ${request.sessionID}`, error)
+    }
   })
 
   const content = await readFile(skillPath, "utf8")

@@ -354,7 +354,8 @@ test("a run left active by an earlier process does not block new launches, but a
 
 // One plugin process over an in-memory store; launches go through execute.before so the run is live.
 // `read` can delay storage reads to force interleavings; `approve` stands in for the permission prompt.
-async function host({ read = async () => {}, approve = async () => {} } = {}) {
+// `messages` is the session transcript the plugin reads through session.context.
+async function host({ read = async () => {}, approve = async () => {}, messages = () => [] } = {}) {
   const store = new Map()
   const hooks = {}
   let handlers
@@ -381,7 +382,7 @@ async function host({ read = async () => {}, approve = async () => {} } = {}) {
       },
     },
     session: {
-      context: async () => [],
+      context: async () => messages(),
       get: async () => ({ model: "m", permissions: [] }),
       hook: async (name, fn) => void (hooks[`session.${name}`] = fn),
     },
@@ -589,4 +590,82 @@ test("same-source restart reuses calls finished after an interrupted one; edited
     results: ["cached A", "live B", "live C"],
     live: ["B", "C"],
   })
+})
+
+test("the stop note covers the first turn after a stop and follows the transcript", async () => {
+  let transcript = []
+  const { hooks, rpc, launch, runs } = await host({ messages: () => transcript })
+  const run = await launch({ script: plain })
+  await rpc("stop", run.id)
+  const at = runs()[0].finishedAt
+  const notes = async () => {
+    const request = { sessionID: "s", system: [] }
+    await hooks["session.context"](request)
+    return request.system.length
+  }
+  assert.equal(await notes(), 1)
+  // Further requests in the same turn keep the note.
+  transcript = [{ type: "assistant", id: "a", time: { created: at + 1 }, content: [] }]
+  assert.equal(await notes(), 1)
+  transcript.push({ type: "user", id: "u", time: { created: at + 2 } })
+  assert.equal(await notes(), 0)
+  // A cancel that failed after the stop was recorded: the job finished, so the user did not stop it.
+  transcript = [
+    {
+      type: "assistant",
+      id: "m",
+      time: { created: at - 1 },
+      content: [{ type: "tool", id: "c", state: { status: "completed", metadata: { jobID: "j" } }, time: {} }],
+    },
+    { type: "synthetic", metadata: { jobID: "j", state: "completed" }, time: { created: at + 1 } },
+  ]
+  assert.equal(await notes(), 0)
+})
+
+test("the stop note never fails a model request", async () => {
+  let broken = false
+  const { hooks, rpc, launch } = await host({
+    messages: () => {
+      if (broken) throw new Error("transcript unavailable")
+      return []
+    },
+  })
+  const run = await launch({ script: plain })
+  await rpc("stop", run.id)
+  broken = true
+  const request = { sessionID: "s", system: [] }
+  await hooks["session.context"](request)
+  assert.deepEqual(request.system, [])
+})
+
+test("a pause that races the end of the run cannot overwrite the finished status", async () => {
+  const reading = Promise.withResolvers()
+  const hold = Promise.withResolvers()
+  let block = false
+  const { hooks, rpc, launch, runs } = await host({
+    read: async (key) => {
+      if (block && key.includes("/runs/")) {
+        block = false
+        reading.resolve()
+        await hold.promise
+      }
+    },
+  })
+  const run = await launch({ script: plain })
+  block = true
+  const finishing = hooks["execute.after"]({
+    tool: "execute",
+    input: { code: `// workflow-run ${run.id}\nreturn 1` },
+    sessionID: "s",
+    id: "c",
+    status: "completed",
+    result: { content: [], output: {} },
+  })
+  await reading.promise
+  const pausing = rpc("pause", run.id)
+  await tick()
+  hold.resolve()
+  await finishing
+  await assert.rejects(pausing, /Only a running workflow/)
+  assert.equal(runs()[0].status, "completed")
 })
