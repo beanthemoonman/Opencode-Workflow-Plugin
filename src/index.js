@@ -513,11 +513,11 @@ export async function setup(ctx) {
       event.tool === "execute" && typeof event.input?.code === "string" && marker.exec(event.input.code)?.[1]
     if (!runId) return
     // Serialized with pause, resume, and stop so a pause cannot overwrite the finished status.
-    const run = await exclusive(runId, async () => {
+    const { run, error } = await exclusive(runId, async () => {
       replays.delete(runId)
       release(runId)
       const run = await ctx.storage.get(runKey(event.sessionID, runId))
-      if (!run || run.callID !== event.id || !active(run)) return
+      if (!run || run.callID !== event.id || !active(run)) return {}
       const error =
         event.status === "error"
           ? event.error.message
@@ -530,7 +530,7 @@ export async function setup(ctx) {
         status: error === undefined ? "completed" : "failed",
         ...(error === undefined ? {} : { error }),
       })
-      return run
+      return { run, error }
     })
     if (!run) return
     if (event.status === "completed") {
