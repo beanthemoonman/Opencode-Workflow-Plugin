@@ -350,3 +350,125 @@ test("a run left active by an earlier process does not block new launches, but a
   await launch(2)
   await assert.rejects(launch(3), /Stop or finish the active workflow/)
 })
+
+// One plugin process over an in-memory store; launches go through execute.before so the run is live.
+async function host() {
+  const store = new Map()
+  const hooks = {}
+  let handlers
+  let checkpointTool
+  const noop = async () => {}
+  await setup({
+    app: { version: "" },
+    options: {},
+    location: { project: { id: "p", directory: tmpdir() }, directory: "d", workspaceID: "w" },
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => void store.set(key, value),
+      scan: async ({ prefix }) => ({
+        entries: [...store].filter(([key]) => key.startsWith(prefix)).sort().map(([key, value]) => ({ key, value })),
+      }),
+    },
+    rpc: {
+      register: async (_, methods) => {
+        handlers = methods
+        return { events: { emit: noop } }
+      },
+    },
+    session: { context: async () => [], get: async () => ({ model: "m", permissions: [] }) },
+    tool: {
+      transform: async (fn) => fn({ add: (tool) => tool.name === "workflow_checkpoint" && (checkpointTool = tool) }),
+      hook: async (name, fn) => void (hooks[name] = fn),
+    },
+    permission: { assert: noop },
+    agent: { transform: noop },
+    skill: { transform: noop },
+    command: { transform: noop },
+    event: { subscribe: async function* () {} },
+  })
+  const runs = () => [...store.values()].filter((value) => value.token)
+  const launch = async (input) => {
+    const before = new Set(runs().map((run) => run.id))
+    await hooks["execute.before"]({ tool: "workflow_run", info: {}, agent: "build", sessionID: "s", messageID: "m", id: "c", input })
+    return runs().find((run) => !before.has(run.id))
+  }
+  const checkpoint = (run) => async (event) =>
+    (await checkpointTool.execute({ ...event, runId: run.id, token: run.token }, { sessionID: "s", messageID: "m", codemode: true }))
+      .output
+  return { store, hooks, handlers: () => handlers, launch, checkpoint }
+}
+
+test("pause holds queued calls at dispatch, lets in-flight calls finish, and resume releases them", async () => {
+  const { store, handlers, launch, checkpoint } = await host()
+  const run = await launch({ script: "export const meta = { name: \"demo\", description: \"Demo\" }\nreturn 1" })
+  const invoked = []
+  const inFlight = Promise.withResolvers()
+  const api = helpers(
+    async (prompt) => {
+      invoked.push(prompt)
+      if (prompt === "A") await inFlight.promise
+      return prompt
+    },
+    checkpoint(run),
+    { concurrency: 2, maximumCalls: 10 },
+  )
+  const first = api.agent("A")
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await handlers().pause({ sessionID: "s", runId: run.id })
+  const second = api.agent("B")
+  inFlight.resolve()
+  assert.equal(await first, "A")
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(invoked, ["A"])
+  const calls = [...store].filter(([key]) => key.includes(`/calls/${run.id}/`)).map(([, call]) => call.status)
+  assert.deepEqual(calls, ["completed", "queued"])
+  assert.equal((await handlers().list({ sessionID: "s", activeOnly: true })).runs[0].status, "paused")
+  await assert.rejects(handlers().remove({ sessionID: "s", runId: run.id }), /Stop the workflow run/)
+  await handlers().resume({ sessionID: "s", runId: run.id })
+  assert.equal(await second, "B")
+  assert.deepEqual(invoked, ["A", "B"])
+})
+
+test("stopping a paused run rejects the calls waiting at dispatch", async () => {
+  const { hooks, handlers, launch, checkpoint } = await host()
+  const run = await launch({ script: "export const meta = { name: \"demo\", description: \"Demo\" }\nreturn 1" })
+  const api = helpers(async () => assert.fail("unexpected agent"), checkpoint(run), { concurrency: 2, maximumCalls: 10 })
+  await handlers().pause({ sessionID: "s", runId: run.id })
+  const waiting = api.parallel([() => api.agent("A"), () => api.agent("B")])
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await handlers().stop({ sessionID: "s", runId: run.id })
+  assert.deepEqual(await waiting, [null, null])
+  await assert.rejects(api.finish(), /was stopped|not part of an active workflow/)
+  await assert.rejects(handlers().pause({ sessionID: "s", runId: run.id }), /Only a running workflow/)
+  const after = { tool: "execute", sessionID: "s", id: "c", input: { code: `// workflow-run ${run.id}\n` }, status: "error" }
+  await hooks["execute.after"](after)
+  assert.match(after.error.message, /user stopped workflow run .* Do not relaunch it unless the user asks/)
+})
+
+test("a same-source restart reuses finished calls after an interrupted one; an edited replay stops at the first miss", async () => {
+  const { store, launch, checkpoint } = await host()
+  const prefix = `workflows/${digest(JSON.stringify(["p", "d", "w"]))}/s/`
+  const source = `${header}return 1`
+  const previous = await launch({ script: source })
+  store.set(`${prefix}runs/${previous.id}`, { ...previous, status: "stopped", finishedAt: 1 })
+  // Call 1 was in flight when the run stopped; calls 0 and 2 had finished.
+  for (const [index, prompt, status] of [[0, "A", "completed"], [1, "B", "running"], [2, "C", "completed"]]) {
+    const options = { agent: "workflow-reader" }
+    const fingerprint = digest(JSON.stringify({ options, prompt }))
+    store.set(`${prefix}calls/${previous.id}/000${index}`, { index, prompt, fingerprint, status, value: `cached ${prompt}` })
+  }
+  const replay = async (input) => {
+    const run = await launch({ ...input, resumeFromRunId: previous.id })
+    const live = []
+    const continueReplay = run.sha256 === previous.sha256
+    assert.ok(compileRun(parseWorkflow(run.source), run, {}).includes(`"continueReplay":${continueReplay}`))
+    const config = { concurrency: 1, maximumCalls: 10, resume: true, readOnly: true, reader: "workflow-reader", continueReplay }
+    const api = helpers(async (prompt) => live.push(prompt) && `live ${prompt}`, checkpoint(run), config)
+    const results = []
+    for (const prompt of ["A", "B", "C"]) results.push(await api.agent(prompt))
+    store.set(`${prefix}runs/${run.id}`, { ...run, status: "completed" })
+    return { results, live }
+  }
+  assert.deepEqual(await replay({}), { results: ["cached A", "live B", "cached C"], live: ["B"] })
+  assert.deepEqual(await replay({ script: `${source}\n` }), { results: ["cached A", "live B", "live C"], live: ["B", "C"] })
+})

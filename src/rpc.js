@@ -19,6 +19,9 @@ export const Workflow = Rpc.define({
     get: { input: request({ sessionID: string, runId: string }), output: object },
     save: { input: request({ sessionID: string, runId: string }), output: request({ path: string }) },
     remove: { input: request({ sessionID: string, runId: string }), output: request({}) },
+    pause: { input: request({ sessionID: string, runId: string }), output: request({}) },
+    resume: { input: request({ sessionID: string, runId: string }), output: request({}) },
+    stop: { input: request({ sessionID: string, runId: string }), output: request({}) },
   },
   events: { updated: { schema: request({ sessionID: string, runId: string }) } },
 })

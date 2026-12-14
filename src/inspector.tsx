@@ -8,6 +8,7 @@ import {
   findChild,
   groupPhases,
   logText,
+  pausable as canPause,
   progress,
   replayable as canReplay,
   step,
@@ -281,6 +282,7 @@ function Inspector(props) {
   const selected = () => (runID() ? run() : currentRow()?.run)
   const replayable = () => canReplay(selected())
   const stoppable = () => canStop(selected())
+  const pausable = () => canPause(selected())
   const deletable = () => canDelete(selected())
   const commands = () => [
     { bind: "up", run: () => move(-1) },
@@ -311,11 +313,24 @@ function Inspector(props) {
         }),
     },
     {
+      bind: "p",
+      enabled: Boolean(pausable()) && !busy(),
+      run: () =>
+        action(async () => {
+          const target = selected()
+          if (target.status === "paused") await rpc.resume(input(target.id), options)
+          else await rpc.pause(input(target.id), options)
+          refresh()
+        }),
+    },
+    {
       bind: "x",
       enabled: Boolean(stoppable()) && !busy(),
       run: () =>
         action(async () => {
-          await ctx.client.experimental.job.cancel({ id: selected().jobID })
+          const target = selected()
+          await rpc.stop(input(target.id), options)
+          await ctx.client.experimental.job.cancel({ id: target.jobID })
           refresh()
         }),
     },
@@ -564,6 +579,7 @@ function Inspector(props) {
           !detail() && pane() === "agents" && "← phases",
           selected() && "s save",
           replayable() && "r replay",
+          pausable() && (selected().status === "paused" ? "p resume" : "p pause"),
           stoppable() && "x stop",
           deletable() && "d delete",
           run() && "v source · l log",

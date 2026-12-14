@@ -42,7 +42,13 @@ const checkpointInput = object(
 const launching = new Set()
 // Runs this process made active. Its permission prompt or Code Mode call cannot outlive the process.
 const live = new Set()
-const active = (run) => run.status === "awaiting approval" || run.status === "running"
+const active = (run) => run.status === "awaiting approval" || run.status === "running" || run.status === "paused"
+// Pause gates per run ID. Queued calls wait on one at dispatch; it is in-process state, so a restart drops it.
+const gates = new Map()
+const release = (runId) => {
+  gates.get(runId)?.resolve()
+  gates.delete(runId)
+}
 
 const canonical = (value) => {
   if (Array.isArray(value)) return value.map(canonical)
@@ -211,6 +217,29 @@ export async function setup(ctx) {
       await updated(run)
       return {}
     },
+    pause: async ({ sessionID, runId }) => {
+      const run = await getRun(sessionID, runId)
+      if (run.status !== "running" || !live.has(runKey(sessionID, runId)))
+        throw new Error("Only a running workflow can be paused.")
+      if (!gates.has(run.id)) gates.set(run.id, Promise.withResolvers())
+      await put({ ...run, status: "paused" })
+      return {}
+    },
+    resume: async ({ sessionID, runId }) => {
+      const run = await getRun(sessionID, runId)
+      if (run.status !== "paused") throw new Error("The workflow run is not paused.")
+      await put({ ...run, status: "running" })
+      release(run.id)
+      return {}
+    },
+    // Recorded before the TUI cancels the job, so queued calls are released and execute.after can tell the model.
+    stop: async ({ sessionID, runId }) => {
+      const run = await getRun(sessionID, runId)
+      if (!active(run)) throw new Error("The workflow run is not active.")
+      await put({ ...run, status: "stopped", finishedAt: Date.now() })
+      release(run.id)
+      return {}
+    },
   })
   const updated = (run) => rpc.events.emit("updated", { sessionID: run.sessionID, runId: run.id })
   const put = async (run) => {
@@ -243,7 +272,8 @@ export async function setup(ctx) {
           !context.codemode ||
           run.token !== input.token ||
           run.messageID !== context.messageID ||
-          run.status !== "running"
+          // In-flight agents of a paused run still record their results.
+          (run.status !== "running" && run.status !== "paused")
         ) {
           throw new Tool.Error({ message: "This call is not part of an active workflow." })
         }
@@ -276,7 +306,8 @@ export async function setup(ctx) {
             cached = calls.get(fingerprint)?.[count]
           }
           const hit = cached?.status === "completed" && cached.fingerprint === fingerprint
-          if (!hit) replays.delete(run.id)
+          // A same-source restart keeps matching after a miss; an edited script stops replay at the first miss.
+          if (!hit && !run.continueReplay) replays.delete(run.id)
           const label = String(input.options.label ?? input.prompt).slice(0, 160)
           // Use an exact child title to distinguish parallel calls with the same label.
           const childTitle = hit
@@ -302,6 +333,15 @@ export async function setup(ctx) {
         }
         if (input.action === "dispatch") {
           if (previous?.status !== "queued") throw new Error("Workflow agent call is not queued.")
+          while (gates.has(run.id)) {
+            const gate = gates.get(run.id)
+            await new Promise((resolve, reject) => {
+              gate.promise.then(resolve)
+              context.signal?.addEventListener("abort", () => reject(context.signal.reason), { once: true })
+            })
+          }
+          if ((await getRun(run.sessionID, run.id)).status !== "running")
+            throw new Tool.Error({ message: "The workflow run was stopped." })
           await ctx.storage.set(key, { ...previous, status: "running", startedAt: Date.now() })
           await updated(run)
           return { output: { hit: false } }
@@ -390,6 +430,8 @@ export async function setup(ctx) {
         startedAt: Date.now(),
         ...(args === undefined ? {} : { args }),
         ...(previous ? { resumeFromRunId: previous.id } : {}),
+        // Unchanged source: a call whose input depended on a re-run result gets a new fingerprint and runs live anyway.
+        ...(previous?.sha256 === workflow.sha256 ? { continueReplay: true } : {}),
       }
       await put(run)
       await ctx.permission.assert({
@@ -440,8 +482,18 @@ export async function setup(ctx) {
       event.tool === "execute" && typeof event.input?.code === "string" && marker.exec(event.input.code)?.[1]
     if (!runId) return
     replays.delete(runId)
+    release(runId)
     const run = await ctx.storage.get(runKey(event.sessionID, runId))
-    if (!run || run.callID !== event.id || !active(run)) return
+    if (!run || run.callID !== event.id) return
+    // Only the stop RPC stores "stopped"; reconcile never writes its result back.
+    if (run.status === "stopped") {
+      const text = `The user stopped workflow run ${run.id}. Do not relaunch it unless the user asks.`
+      if (event.status === "completed")
+        event.result = { ...event.result, content: [...event.result.content, { type: "text", text }] }
+      else event.error = new Tool.Error({ message: text })
+      return
+    }
+    if (!active(run)) return
     const error =
       event.status === "error"
         ? event.error.message
