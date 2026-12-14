@@ -92,7 +92,7 @@ test("enables replay only for finished replayable runs and stop only for active 
   assert.equal(Boolean(stoppable({ status: "running", jobID: "job_1", meta })), true)
   assert.equal(Boolean(stoppable({ status: "awaiting approval", jobID: "job_1", meta })), true)
   assert.equal(Boolean(stoppable({ status: "paused", jobID: "job_1", meta })), true)
-  // Foreground runs have no jobID; the README sends users to OpenCode's own stop control.
+  // Foreground and background runs get a jobID once OpenCode starts the execute call; before that, nothing to cancel.
   assert.equal(Boolean(stoppable({ status: "running", meta })), false)
   assert.equal(Boolean(stoppable({ status: "completed", jobID: "job_1", meta })), false)
   assert.equal(Boolean(stoppable(undefined)), false)
@@ -110,7 +110,8 @@ test("enables replay only for finished replayable runs and stop only for active 
 test("pauses running runs of any kind and resumes paused ones", () => {
   assert.equal(pausable({ status: "running", meta: {} }), true)
   assert.equal(pausable({ status: "paused", meta: {} }), true)
-  for (const status of ["awaiting approval", "completed", "failed", "stopped"]) assert.equal(pausable({ status }), false)
+  for (const status of ["awaiting approval", "completed", "failed", "stopped"])
+    assert.equal(pausable({ status }), false)
   assert.equal(pausable(undefined), false)
 })
 
