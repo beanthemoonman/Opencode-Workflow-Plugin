@@ -226,7 +226,7 @@ export async function setup(ctx) {
       options: { codemode: false },
       input: runInput,
       description:
-        "Run an explicitly requested workflow in native Code Mode. Provide one of inline script, name, or project scriptPath; optionally pass JSON args, resumeFromRunId, or background (requires full_codemode). With only resumeFromRunId, reuse the saved source and args.",
+        "Run an explicitly requested workflow in native Code Mode. Provide one of inline script, name, or project scriptPath; optionally pass JSON args, resumeFromRunId, or background (requires full_codemode). With only resumeFromRunId, reuse the saved source and args. Don't rerun or replay a previous workflow for follow-up edits unless the user asks.",
       execute: async () => {
         throw new Tool.Error({ message: "Workflow execution requires native Code Mode in this session." })
       },
@@ -457,7 +457,7 @@ export async function setup(ctx) {
     if (event.status === "completed") {
       event.result = {
         ...event.result,
-        content: [...event.result.content, { type: "text", text: `Workflow run ID: ${run.id}` }],
+        content: [...event.result.content, { type: "text", text: `Workflow run ID: ${run.id}\nThe workflow run is finished. Handle follow-up requests directly. Call workflow_run again only if the user asks to run, rerun, or replay a workflow.` }],
       }
     }
   })

@@ -1,6 +1,6 @@
 # Workflow authoring
 
-Use this skill when the user explicitly asks for a workflow. Scout first to find the actual work list, then write one small JavaScript script for the work that benefits from independent agents. Pass it inline to `workflow_run` as `script`. Use `name` or `scriptPath` to run a saved workflow. Pass structured input as JSON `args`, not a string containing JSON.
+Use this skill when the user explicitly asks for a workflow, including in a follow-up turn. Scout first to find the actual work list, then write one small JavaScript script for the work that benefits from independent agents. Pass it inline to `workflow_run` as `script`. Use `name` or `scriptPath` to run a saved workflow. Pass structured input as JSON `args`, not a string containing JSON.
 
 Start scripts with a literal `export const meta`. `name` is a lowercase slug, `description` is one line, and `phases` optionally lists titles and details shown before launch. `replayable: true` opts into read-only replay: use `agent()` for all external access; the runner selects the plugin's read-only `workflow-reader`. Omit it for workflows that can change anything. Saved scripts are in `.opencode/workflows/` and editable as normal JavaScript files.
 
@@ -26,3 +26,4 @@ return summaries
 - `phase(title)` sets the default for future calls. Inside parallel branches pass `phase` per call to avoid sharing mutable phase state. `await log(message)` adds a progress entry.
 - Choose a clear stopping condition and size the fan-out to the request. Scout → verify → synthesize is usually enough. Use independent perspectives when they can catch different mistakes.
 - `/workflows` shows the SHA-256 revision, source, and per-call status. To replay, pass `resumeFromRunId`. To replay an edited script pass both that ID and the updated `script`, `name`, or `scriptPath`. The first cache miss starts live work; subsequent calls also run live.
+- After a run finishes, handle follow-up requests directly. Call `workflow_run` again only if the user asks to run, rerun, or replay a workflow.
