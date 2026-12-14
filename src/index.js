@@ -457,7 +457,17 @@ export async function setup(ctx) {
     if (event.status === "completed") {
       event.result = {
         ...event.result,
-        content: [...event.result.content, { type: "text", text: `Workflow run ID: ${run.id}\nThe workflow run is finished. Handle follow-up requests directly. Call workflow_run again only if the user asks to run, rerun, or replay a workflow.` }],
+        content: [
+          ...event.result.content,
+          {
+            type: "text",
+            // A failed script still needs fixing, so only a successful run tells the model to stop using workflows.
+            text:
+              error === undefined
+                ? `Workflow run ID: ${run.id}\nThe workflow run is finished. Handle follow-up requests directly. Call workflow_run again only if the user asks to run, rerun, or replay a workflow.`
+                : `Workflow run ID: ${run.id}`,
+          },
+        ],
       }
     }
   })
