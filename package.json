@@ -21,6 +21,6 @@
   "dependencies": {
     "@opencode/plugin": "2.5.1",
     "@opencode/schema": "2.5.1",
-    "acorn": "^8.15.0"
+    "acorn": "^8.19.2"
   }
 }
