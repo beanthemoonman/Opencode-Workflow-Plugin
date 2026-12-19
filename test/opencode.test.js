@@ -12,8 +12,9 @@ import { fileURLToPath } from "node:url"
 
 const binary = process.env.WORKFLOW_TEST_OPENCODE
 
-test("OpenCode runs, saves, replays, approves, cancels, and deletes workflows", { skip: !binary, timeout: 60_000 }, async () => {
+test("OpenCode runs, saves, replays, approves, cancels, and deletes workflows", { skip: !binary, timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(path.join(process.env.WORKFLOW_TEST_TMP ?? tmpdir(), "workflow-opencode-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const source = `export const meta = { name: "demo", description: "Demo", replayable: true }
 const result = await agent("SCRIPT_CHILD", { label: "A", agent: "explore" })
 await log("verification complete")
@@ -70,6 +71,11 @@ return { result, args }
         )
         .join("") + "data: [DONE]\n\n",
     )
+  })
+  // spawn() throws when the binary cannot run, before the try below; an open server would keep the test process alive.
+  t.after(() => {
+    model.closeAllConnections()
+    model.close()
   })
   model.listen(0, "127.0.0.1")
   await once(model, "listening")
@@ -281,8 +287,5 @@ return { result, args }
   } finally {
     server.kill()
     await exited.catch(() => {})
-    model.closeAllConnections()
-    model.close()
-    await rm(root, { recursive: true, force: true })
   }
 })
