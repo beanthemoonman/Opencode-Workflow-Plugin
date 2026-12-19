@@ -17,8 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        opencode: ['2.4.6', '2.5.1', 'latest']
-    # The latest leg is an early warning; the minimum (2.4.6) and pinned (2.5.1) versions gate merges.
+        opencode: ['2.4.6', '2.5.1', '2.6.4', 'latest']
+    # The latest leg is an early warning; the minimum (2.4.6), 2.5.1, and pinned (2.6.4) versions gate merges.
     continue-on-error: ${{ matrix.opencode == 'latest' }}
     steps:
       - uses: actions/checkout@v7

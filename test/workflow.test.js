@@ -85,9 +85,9 @@ test("names the missing codemode_agents flag instead of failing at the first age
 
 test("rejects unsupported OpenCode versions and skips non-release builds", (t) => {
   const warn = t.mock.method(console, "warn", () => {})
-  for (const version of ["2.4.6", "2.5.1", "2.5.9", "", "0.0.0", "2.6.0-dev"]) checkVersion(version)
+  for (const version of ["2.4.6", "2.5.1", "2.6.4", "2.6.9", "", "0.0.0", "2.6.0-dev"]) checkVersion(version)
   assert.equal(warn.mock.callCount(), 0)
-  checkVersion("2.6.0")
+  checkVersion("2.7.0")
   assert.equal(warn.mock.callCount(), 1)
   for (const version of ["2.4.5", "2.3.9", "3.0.0", "1.9.9"]) assert.throws(() => checkVersion(version), /2\.4\.6 through 2\.x/)
 })

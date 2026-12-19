@@ -6,7 +6,7 @@ Author a JavaScript script for a multi-agent task, run it in OpenCode’s native
 
 ## Install locally
 
-Use OpenCode **2.4.6 through 2.5.x** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
+Use OpenCode **2.4.6 through 2.6.x** and Node **22.19 or newer** for npm commands. From this repository, run `npm ci`. Add the plugin directory to the `opencode.jsonc` of a project where you want to use it:
 
 ```jsonc
 {
@@ -23,7 +23,7 @@ Use OpenCode **2.4.6 through 2.5.x** and Node **22.19 or newer** for npm command
 
 Use an agent and model with tool calling and permission to use Code Mode. OpenCode evaluates the `workflow_run` permission against `<name>@<source-sha256>` and still checks the permissions for the script’s tools and agents. If you already have a broad allow rule and want an approval for every run, add a final `workflow_run` rule with resource `*` and effect `ask`.
 
-The plugin relies on experimental OpenCode APIs, so it only loads on OpenCode 2.4.6 through 2.x. Code Mode's `agent()` first shipped in 2.4.3, and on 2.4.3 through 2.4.5, stopping a background run leaves it stuck as running. On 2.6 or later the plugin loads, but it logs a warning because only 2.4.6 through 2.5.x are tested. CI runs the tests against 2.4.6 and 2.5.1 on every push, and against the latest OpenCode release on every push and every Monday. A failure on the latest leg is an early warning and doesn't block merges.
+The plugin relies on experimental OpenCode APIs, so it only loads on OpenCode 2.4.6 through 2.x. Code Mode's `agent()` first shipped in 2.4.3, and on 2.4.3 through 2.4.5, stopping a background run leaves it stuck as running. On 2.7 or later the plugin loads, but it logs a warning because only 2.4.6 through 2.6.x are tested. CI runs the tests against 2.4.6, 2.5.1, and 2.6.4 on every push, and against the latest OpenCode release on every push and every Monday. A failure on the latest leg is an early warning and doesn't block merges.
 
 ## Use it
 
@@ -63,4 +63,4 @@ The default limits are eight concurrent agents and 100 calls per run. A call pas
 
 ## Verify
 
-Run `npm test` for parser, file, argument, pipeline, and replay tests. Set `WORKFLOW_TEST_OPENCODE` to the absolute path of the OpenCode 2.5.1 executable to include the integration test. It starts an isolated OpenCode server and a local fake model, so it uses no provider account. The `./rpc` export exposes session-scoped `list`, `get`, `save`, `remove`, `pause`, `resume`, `stop`, and the `updated` event for other clients.
+Run `npm test` for parser, file, argument, pipeline, and replay tests. Set `WORKFLOW_TEST_OPENCODE` to the absolute path of the OpenCode 2.6.4 executable to include the integration test. It starts an isolated OpenCode server and a local fake model, so it uses no provider account. The `./rpc` export exposes session-scoped `list`, `get`, `save`, `remove`, `pause`, `resume`, `stop`, and the `updated` event for other clients.
