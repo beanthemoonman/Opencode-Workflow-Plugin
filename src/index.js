@@ -99,7 +99,7 @@ export function checkVersion(version) {
   if (major === 0) return
   if (major !== 2 || minor < 4 || (minor === 4 && patch < 6))
     throw new Error(`opencode-workflow supports OpenCode 2.4.6 through 2.x; this is ${version}.`)
-  if (minor > 5) console.warn(`opencode-workflow is tested with OpenCode 2.4.6 through 2.5.x; ${version} may break it.`)
+  if (minor > 6) console.warn(`opencode-workflow is tested with OpenCode 2.4.6 through 2.6.x; ${version} may break it.`)
 }
 
 export async function setup(ctx) {
