@@ -19,7 +19,7 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@opencode/plugin": "2.6.4",
+    "@opencode/plugin": "2.6.6",
     "@opencode/schema": "2.6.4",
     "acorn": "^8.19.2"
   }
